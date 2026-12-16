@@ -1,6 +1,7 @@
 package ops
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -298,7 +299,11 @@ type Flag struct {
 
 // SaveFlag stores a flag for the human.
 func (q *Queue) SaveFlag(f Flag) (string, error) {
-	name := fmt.Sprintf("%s-%s.json", f.TS.UTC().Format("20060102T150405.000"), f.Severity)
+	// A random suffix keeps several flags written in the same millisecond
+	// (e.g. one executor run) from overwriting each other.
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	name := fmt.Sprintf("%s-%s-%x.json", f.TS.UTC().Format("20060102T150405.000"), f.Severity, rnd)
 	path := filepath.Join(q.StateDir, "flags", name)
 	return path, WriteJSON(path, f, 0o640)
 }

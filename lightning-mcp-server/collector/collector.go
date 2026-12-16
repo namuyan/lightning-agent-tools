@@ -5,6 +5,7 @@ package collector
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -438,7 +439,8 @@ func (c *Collector) alert(key, kind, chanID, msg string, data map[string]any) {
 		}
 	}
 	_ = c.Store.SetMeta(mk, strconv.FormatInt(now.Unix(), 10))
-	a := ops.Alert{ID: fmt.Sprintf("%s-%s", now.UTC().Format("20060102T150405"), kind),
+	sum := sha256.Sum256([]byte(key))
+	a := ops.Alert{ID: fmt.Sprintf("%s-%s-%x", now.UTC().Format("20060102T150405"), kind, sum[:4]),
 		TS: now.UTC(), Kind: kind, ChanID: chanID, Message: msg, Data: data}
 	path, err := c.Queue.SaveAlert(a)
 	if err != nil {
