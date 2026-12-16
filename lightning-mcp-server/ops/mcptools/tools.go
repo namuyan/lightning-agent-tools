@@ -1,0 +1,606 @@
+// Package mcptools exposes the ops_* MCP tools (PROJECT.md §16.2) used by
+// the operations agent. The tools only read ops.db (opened read-only) and
+// write files into the agent's own directories (proposal queue, run
+// summaries, flags, kb/). They never talk to the Lightning node.
+package mcptools
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// Registrar is the subset of *mcp.Server used here.
+type Registrar interface {
+	AddTool(tool *mcp.Tool, handler mcp.ToolHandler)
+}
+
+// Config configures the ops tools.
+type Config struct {
+	Store    *ops.Store
+	Queue    *ops.Queue
+	KB       *ops.KB
+	Limits   ops.Limits
+	HaltFile string
+	// Profile restricts the registered tools to one job (daily, weekly,
+	// alert). Empty registers everything.
+	Profile string
+	Now     func() time.Time
+}
+
+// Service implements the ops tools.
+type Service struct {
+	cfg Config
+
+	mu        sync.Mutex
+	job       ops.Job
+	runID     string
+	submitted int
+}
+
+// New creates the service.
+func New(cfg Config) (*Service, error) {
+	if cfg.Store == nil || cfg.Queue == nil || cfg.KB == nil {
+		return nil, fmt.Errorf("ops tools need --ops-db, --queue-dir and --kb-dir")
+	}
+	if cfg.Profile != "" && !ops.ValidJob(cfg.Profile) {
+		return nil, fmt.Errorf("unknown profile %q (want daily, weekly or alert)", cfg.Profile)
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &Service{cfg: cfg}, nil
+}
+
+type toolDef struct {
+	tool    *mcp.Tool
+	handler mcp.ToolHandler
+	jobs    []ops.Job // jobs that may use the tool
+}
+
+var (
+	all    = []ops.Job{ops.JobDaily, ops.JobWeekly, ops.JobAlert}
+	dw     = []ops.Job{ops.JobDaily, ops.JobWeekly}
+	weekly = []ops.Job{ops.JobWeekly}
+)
+
+func schema(props map[string]any, required ...string) map[string]any {
+	s := map[string]any{"type": "object", "properties": props}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+
+func str(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
+
+// Register adds the tools allowed by the profile to the MCP server and
+// returns their names.
+func (s *Service) Register(r Registrar) []string {
+	defs := []toolDef{
+		{&mcp.Tool{Name: "ops_get_briefing",
+			Description: "ALWAYS CALL FIRST. Returns everything for this run: node status, health summary, budget, limits, allowed_actions, an ordered todo list, experiments, pending proposals, recent results, last run summary, playbook rules.",
+			InputSchema: schema(map[string]any{"job": map[string]any{"type": "string", "enum": []string{"daily", "weekly", "alert"}}}, "job")},
+			s.handleBriefing, all},
+		{&mcp.Tool{Name: "ops_end_run",
+			Description: "ALWAYS CALL LAST. Saves a 3-6 sentence summary and short open_items for the next run.",
+			InputSchema: schema(map[string]any{
+				"run_id":     str("run_id from the briefing"),
+				"summary":    str("3-6 short sentences"),
+				"open_items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			}, "run_id", "summary")},
+			s.handleEndRun, all},
+		{&mcp.Tool{Name: "ops_get_channel",
+			Description: "One-page card for one channel: health and reasons, flows 7d/30d, our and the peer's policy, balance history, recent ledger entries, experiments and candidate actions.",
+			InputSchema: schema(map[string]any{"chan_id": str("decimal channel id from the briefing")}, "chan_id")},
+			s.handleChannel, all},
+		{&mcp.Tool{Name: "ops_get_candidates",
+			Description: "Pre-computed candidate actions with numbers. kind: fee, rebalance, loop (daily and weekly), open, close (weekly only).",
+			InputSchema: schema(map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"fee", "rebalance", "loop", "open", "close"}}}, "kind")},
+			s.handleCandidates, dw},
+		{&mcp.Tool{Name: "ops_get_budget", Description: "Liquidity budget: monthly budget, spent, remaining, 90-day net.",
+			InputSchema: schema(map[string]any{})}, s.handleBudget, all},
+		{&mcp.Tool{Name: "ops_get_ledger", Description: "Recent proposals and what happened to them (executed / dry_run / rejected + reason).",
+			InputSchema: schema(map[string]any{"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50}})},
+			s.handleLedger, all},
+		{&mcp.Tool{Name: "ops_query_view", Description: "Read a fixed data view listed in briefing.views. filters: equality on allowed columns only.",
+			InputSchema: schema(map[string]any{
+				"view":    str("view name, e.g. v_channel_flow_30d"),
+				"filters": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
+			}, "view")},
+			s.handleQueryView, weekly},
+		{&mcp.Tool{Name: "ops_read_kb", Description: "Read a knowledge-base file, e.g. playbook.md, peers/<pubkey16>.md, experiments/EXP-001.md.",
+			InputSchema: schema(map[string]any{"path": str("path relative to kb/")}, "path")},
+			s.handleReadKB, all},
+		{&mcp.Tool{Name: "ops_submit_proposal",
+			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (>=2 numbers),\"review_after_days\",\"modifications\"?}. Free form (weekly, or experiment_stop): {type,target,action,rationale,evidence,expected_effect,review_after_days}.",
+			InputSchema: schema(map[string]any{"proposal": map[string]any{"type": "object"}}, "proposal")},
+			s.handleSubmit, dw},
+		{&mcp.Tool{Name: "ops_experiment_note", Description: "Append a dated note with today's numbers to an experiment log.",
+			InputSchema: schema(map[string]any{"exp_id": str("e.g. EXP-001"), "note": str("short note with numbers")}, "exp_id", "note")},
+			s.handleExpNote, dw},
+		{&mcp.Tool{Name: "ops_write_kb", Description: "Write (replace) a knowledge-base .md file. Weekly job only.",
+			InputSchema: schema(map[string]any{"path": str("path relative to kb/"), "content": str("full markdown content")}, "path", "content")},
+			s.handleWriteKB, weekly},
+		{&mcp.Tool{Name: "ops_flag_for_human", Description: "Ask the human to look at something. Always allowed.",
+			InputSchema: schema(map[string]any{
+				"subject":  str("one line"),
+				"details":  str("what happened, which channel/peer, numbers, what to check first"),
+				"severity": map[string]any{"type": "string", "enum": []string{"info", "warning", "critical"}},
+			}, "subject", "details", "severity")},
+			s.handleFlag, all},
+	}
+
+	var names []string
+	for _, d := range defs {
+		if s.cfg.Profile != "" && !hasJob(d.jobs, ops.Job(s.cfg.Profile)) {
+			continue
+		}
+		r.AddTool(d.tool, d.handler)
+		names = append(names, d.tool.Name)
+	}
+	return names
+}
+
+func hasJob(js []ops.Job, j ops.Job) bool {
+	for _, x := range js {
+		if x == j {
+			return true
+		}
+	}
+	return false
+}
+
+// ------------------------------------------------------------- helpers
+
+func args(req *mcp.CallToolRequest) map[string]any {
+	out := map[string]any{}
+	if req == nil || req.Params == nil || len(req.Params.Arguments) == 0 {
+		return out
+	}
+	_ = json.Unmarshal(req.Params.Arguments, &out)
+	if out == nil {
+		out = map[string]any{}
+	}
+	return out
+}
+
+func okJSON(v any) (*mcp.CallToolResult, error) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fail("internal error: %v", err)
+	}
+	const max = 60_000
+	if len(b) > max {
+		b = append(b[:max], []byte("\n... (truncated)")...)
+	}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil
+}
+
+func fail(format string, a ...any) (*mcp.CallToolResult, error) {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf(format, a...)}},
+		IsError: true,
+	}, nil
+}
+
+func strArg(a map[string]any, k string) string {
+	v, _ := a[k].(string)
+	return strings.TrimSpace(v)
+}
+
+func (s *Service) halted() bool {
+	if s.cfg.HaltFile == "" {
+		return false
+	}
+	_, err := os.Stat(s.cfg.HaltFile)
+	return err == nil
+}
+
+func (s *Service) currentJob() (ops.Job, string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.job, s.runID, s.job != ""
+}
+
+// ------------------------------------------------------------- handlers
+
+func (s *Service) handleBriefing(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	a := args(req)
+	job := strArg(a, "job")
+	if !ops.ValidJob(job) {
+		return fail("job must be daily, weekly or alert")
+	}
+	if s.cfg.Profile != "" && job != s.cfg.Profile {
+		return fail("this server runs the %q job; call ops_get_briefing(job=%q)", s.cfg.Profile, s.cfg.Profile)
+	}
+	b, err := ops.BuildBriefing(ops.BriefingInput{
+		Store: s.cfg.Store, Queue: s.cfg.Queue, KB: s.cfg.KB, Job: ops.Job(job),
+		Now: s.cfg.Now(), Limits: s.cfg.Limits, Halt: s.halted(),
+	})
+	if err != nil {
+		return fail("briefing failed: %v. Write this in open_items and call ops_end_run.", err)
+	}
+	s.mu.Lock()
+	s.job, s.runID, s.submitted = ops.Job(job), b.RunID, 0
+	s.mu.Unlock()
+	return okJSON(b)
+}
+
+func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	a := args(req)
+	job, runID, ok := s.currentJob()
+	if !ok {
+		job = ops.Job(s.cfg.Profile)
+	}
+	given := strArg(a, "run_id")
+	if !strings.HasPrefix(given, "run-") {
+		return fail("run_id must be the run_id from the briefing (starts with \"run-\")")
+	}
+	if runID != "" && given != runID {
+		return fail("run_id %q does not match this run (%q)", given, runID)
+	}
+	summary := strArg(a, "summary")
+	if summary == "" || len(summary) > 1500 {
+		return fail("summary must be 1-1500 characters (3-6 short sentences)")
+	}
+	var items []string
+	if raw, ok := a["open_items"].([]any); ok {
+		for _, it := range raw {
+			if sv, ok := it.(string); ok && strings.TrimSpace(sv) != "" {
+				if len(sv) > 300 {
+					sv = sv[:300]
+				}
+				items = append(items, sv)
+			}
+		}
+	}
+	if len(items) > 20 {
+		return fail("open_items has %d entries; keep at most 20 short items", len(items))
+	}
+	rec := ops.RunRecord{RunID: given, Job: string(job), EndedAt: s.cfg.Now().UTC(),
+		Summary: summary, OpenItems: items}
+	if err := s.cfg.Queue.SaveRun(rec); err != nil {
+		return fail("could not save run: %v", err)
+	}
+	return okJSON(map[string]any{"saved": true, "run_id": given})
+}
+
+func (s *Service) handleChannel(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	id := strArg(args(req), "chan_id")
+	if id == "" {
+		return fail("chan_id is required")
+	}
+	date, health, err := s.cfg.Store.LatestHealth()
+	if err != nil {
+		return fail("could not read health: %v", err)
+	}
+	h, ok := health[id]
+	if !ok {
+		return fail("chan_id %s not found in today's data; use chan_id values from briefing.todo", id)
+	}
+	card := map[string]any{
+		"chan_id":     id,
+		"health_date": date,
+		"health":      h.Result.Label,
+		"reasons":     h.Result.Reasons,
+		"metrics":     h.Metrics,
+		"local_ratio": h.Metrics.LocalRatio(),
+	}
+	if chans, err := s.cfg.Store.LatestChannels(); err == nil {
+		for _, c := range chans {
+			if c.ChanID == id {
+				card["peer_alias"] = ops.U(c.PeerAlias)
+				card["peer_pubkey"] = c.PeerPubkey
+				card["channel_point"] = c.ChannelPoint
+			}
+		}
+	}
+	if p, err := s.cfg.Store.PolicyHistory(id, "local", 5); err == nil {
+		card["our_policy_history"] = p
+	}
+	if p, ok := s.cfg.Store.LatestPolicy(id, "remote"); ok {
+		card["peer_policy"] = p
+	}
+	if bh, err := s.cfg.Store.BalanceHistory(id, 14); err == nil {
+		card["balance_history_14d"] = bh
+	}
+	if _, cands, err := s.cfg.Store.Candidates(date, ""); err == nil {
+		var mine []ops.Candidate
+		for _, c := range cands {
+			if c.ChanID == id {
+				mine = append(mine, c)
+			}
+		}
+		card["candidates"] = mine
+	}
+	if led, err := s.cfg.Store.Ledger(s.cfg.Now().Add(-30*24*time.Hour).Unix(), 200); err == nil {
+		var mine []ops.LedgerEntry
+		for _, e := range led {
+			if e.ChanID == id && len(mine) < 10 {
+				mine = append(mine, e)
+			}
+		}
+		card["recent_ledger"] = mine
+	}
+	if exps, err := s.cfg.Store.Experiments(); err == nil {
+		var mine []ops.Experiment
+		for _, e := range exps {
+			if e.ChanID == id {
+				mine = append(mine, e)
+			}
+		}
+		card["experiments"] = mine
+	}
+	return okJSON(card)
+}
+
+func (s *Service) handleCandidates(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	kind := strArg(args(req), "kind")
+	switch kind {
+	case "fee", "rebalance", "loop":
+	case "open", "close":
+		if job, _, _ := s.currentJob(); job != ops.JobWeekly {
+			return fail("kind %q is only available in the weekly job", kind)
+		}
+	default:
+		return fail("kind must be one of fee, rebalance, loop, open, close")
+	}
+	date, cands, err := s.cfg.Store.Candidates("", kind)
+	if err != nil {
+		return fail("could not read candidates: %v", err)
+	}
+	out := map[string]any{"date": date, "kind": kind, "candidates": cands}
+	if kind != "fee" {
+		out["note"] = "candidates of this kind are not computed yet in this phase; skip"
+	}
+	if cands == nil {
+		out["candidates"] = []ops.Candidate{}
+	}
+	return okJSON(out)
+}
+
+func (s *Service) handleBudget(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	b, err := s.cfg.Store.Budget(s.cfg.Limits.FixedMarginSat)
+	if err != nil {
+		return fail("could not compute budget: %v", err)
+	}
+	return okJSON(b)
+}
+
+func (s *Service) handleLedger(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	limit := 20
+	if v, ok := args(req)["limit"].(float64); ok && v >= 1 && v <= 50 {
+		limit = int(v)
+	}
+	l, err := s.cfg.Store.Ledger(0, limit)
+	if err != nil {
+		return fail("could not read ledger: %v", err)
+	}
+	if l == nil {
+		l = []ops.LedgerEntry{}
+	}
+	return okJSON(map[string]any{"entries": l})
+}
+
+func (s *Service) handleQueryView(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	a := args(req)
+	filters := map[string]string{}
+	if f, ok := a["filters"].(map[string]any); ok {
+		for k, v := range f {
+			filters[k] = fmt.Sprint(v)
+		}
+	}
+	limit := 50
+	if v, ok := a["limit"].(float64); ok {
+		limit = int(v)
+	}
+	rows, err := s.cfg.Store.QueryView(strArg(a, "view"), filters, limit)
+	if err != nil {
+		return fail("%v", err)
+	}
+	if rows == nil {
+		rows = []map[string]any{}
+	}
+	return okJSON(map[string]any{"view": strArg(a, "view"), "rows": rows, "count": len(rows)})
+}
+
+func (s *Service) handleReadKB(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	path := strArg(args(req), "path")
+	content, trunc, err := s.cfg.KB.Read(path)
+	if err != nil {
+		return fail("%v", err)
+	}
+	return okJSON(map[string]any{"path": path, "content": content, "truncated": trunc})
+}
+
+func (s *Service) handleWriteKB(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if job, _, _ := s.currentJob(); job != ops.JobWeekly {
+		return fail("ops_write_kb is only allowed in the weekly job")
+	}
+	a := args(req)
+	content, _ := a["content"].(string)
+	if strings.TrimSpace(content) == "" {
+		return fail("content is empty")
+	}
+	if err := s.cfg.KB.Write(strArg(a, "path"), content); err != nil {
+		return fail("%v", err)
+	}
+	return okJSON(map[string]any{"written": strArg(a, "path"), "bytes": len(content)})
+}
+
+func (s *Service) handleExpNote(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	a := args(req)
+	id, note := strArg(a, "exp_id"), strArg(a, "note")
+	if note == "" || len(note) > 600 {
+		return fail("note must be 1-600 characters")
+	}
+	exps, err := s.cfg.Store.Experiments()
+	if err != nil {
+		return fail("could not read experiments: %v", err)
+	}
+	var exp *ops.Experiment
+	for i := range exps {
+		if exps[i].ID == id {
+			exp = &exps[i]
+		}
+	}
+	if exp == nil {
+		return fail("experiment %q not found; use ids from briefing.active_experiments", id)
+	}
+	path := exp.KBPath
+	if path == "" {
+		path = "experiments/" + id + ".md"
+	}
+	line := fmt.Sprintf("- %s: %s", s.cfg.Now().UTC().Format("2006-01-02"), strings.ReplaceAll(note, "\n", " "))
+	if err := s.cfg.KB.Append(path, line); err != nil {
+		return fail("%v", err)
+	}
+	return okJSON(map[string]any{"appended_to": path})
+}
+
+func (s *Service) handleFlag(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	a := args(req)
+	sev := strArg(a, "severity")
+	if sev != "info" && sev != "warning" && sev != "critical" {
+		return fail("severity must be info, warning or critical")
+	}
+	subj, det := strArg(a, "subject"), strArg(a, "details")
+	if subj == "" || det == "" {
+		return fail("subject and details are required")
+	}
+	if len(subj) > 200 || len(det) > 4000 {
+		return fail("subject must be <=200 and details <=4000 characters")
+	}
+	_, runID, _ := s.currentJob()
+	path, err := s.cfg.Queue.SaveFlag(ops.Flag{TS: s.cfg.Now().UTC(), RunID: runID,
+		Subject: subj, Details: det, Severity: sev, Source: "agent"})
+	if err != nil {
+		return fail("could not save flag: %v", err)
+	}
+	return okJSON(map[string]any{"flagged": true, "file": path})
+}
+
+func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	job, runID, ok := s.currentJob()
+	if !ok {
+		return fail("call ops_get_briefing first")
+	}
+	if s.halted() {
+		return fail("HALT is set: do not submit proposals; call ops_end_run")
+	}
+	raw, ok := args(req)["proposal"].(map[string]any)
+	if !ok {
+		return fail("proposal must be a JSON object")
+	}
+	max := s.cfg.Limits.MaxProposals(job)
+	s.mu.Lock()
+	n := s.submitted
+	s.mu.Unlock()
+	if n >= max {
+		return fail("max_proposals_per_run (%d) reached: stop submitting and call ops_end_run", max)
+	}
+
+	now := s.cfg.Now()
+	budget, err := s.cfg.Store.Budget(s.cfg.Limits.FixedMarginSat)
+	if err != nil {
+		return fail("could not read budget: %v", err)
+	}
+	allowed := ops.AllowedActions(job, budget)
+
+	var p ops.Proposal
+	if ops.IsShortForm(raw) {
+		var sp ops.ShortProposal
+		if err := ops.DecodeInto(raw, &sp); err != nil {
+			return fail("proposal has an unknown or mistyped field: %v", err)
+		}
+		c, found := s.cfg.Store.CandidateByID(sp.FromCandidate)
+		if !found {
+			return fail("candidate %q not found; use ids from ops_get_candidates or the channel card", sp.FromCandidate)
+		}
+		if latest, _, _ := s.cfg.Store.Candidates("", ""); latest != "" && c.Date != latest {
+			return fail("candidate %q is from %s and has expired; use today's candidates (%s)", c.ID, c.Date, latest)
+		}
+		if sp.Decision != ops.DecisionSkip && !contains(allowed, c.Type) {
+			return fail("action %q is not allowed now (allowed: %s); use decision \"skip\"", c.Type, strings.Join(allowed, ", "))
+		}
+		id := s.nextID(now, c.Type)
+		p, err = ops.ExpandShort(sp, c, id, runID, now)
+		if err != nil {
+			return fail("%v", err)
+		}
+	} else {
+		var fp ops.FreeProposal
+		if err := ops.DecodeInto(raw, &fp); err != nil {
+			return fail("proposal has an unknown or mistyped field: %v", err)
+		}
+		if job == ops.JobDaily && fp.Type != ops.ActionExperimentStop {
+			return fail("free-form proposals are weekly-only (except experiment_stop); use {\"from_candidate\": ...}")
+		}
+		if err := ops.ValidateFree(fp, allowed); err != nil {
+			return fail("%v", err)
+		}
+		p = ops.ExpandFree(fp, s.nextID(now, fp.Type), runID, now)
+	}
+
+	warnings := []string{}
+	if p.Decision != ops.DecisionSkip && p.Target.ChanID != "" {
+		_, health, _ := s.cfg.Store.LatestHealth()
+		if h, ok := health[p.Target.ChanID]; ok && h.Result.Label == ops.HealthCritical {
+			return fail("channel %s is critical: do not propose, call ops_flag_for_human instead", p.Target.ChanID)
+		}
+		pending, _ := s.cfg.Queue.PendingProposals()
+		for _, q := range pending {
+			if q.Target.ChanID == p.Target.ChanID && q.Type == p.Type && q.Decision != ops.DecisionSkip {
+				return fail("proposal %s for the same channel and type is still pending; skip this one", q.ID)
+			}
+		}
+		if led, err := s.cfg.Store.Ledger(now.Add(-7*24*time.Hour).Unix(), 200); err == nil {
+			for _, e := range led {
+				if e.ChanID == p.Target.ChanID && e.Type == p.Type &&
+					(e.Verdict == "rejected" || e.Verdict == "human_rejected") {
+					warnings = append(warnings, fmt.Sprintf(
+						"a similar proposal (%s) was rejected on %s: %s. If this is not smaller, skip instead.",
+						e.ProposalID, time.Unix(e.TS, 0).UTC().Format("2006-01-02"), e.Reason))
+					break
+				}
+			}
+		}
+	}
+
+	if _, err := s.cfg.Queue.SubmitProposal(p); err != nil {
+		return fail("could not queue proposal: %v", err)
+	}
+	s.mu.Lock()
+	s.submitted++
+	left := max - s.submitted
+	s.mu.Unlock()
+	return okJSON(map[string]any{
+		"status": "accepted_for_review", "id": p.ID, "type": p.Type,
+		"decision": p.Decision, "action": p.Action, "proposals_left": left,
+		"warnings": warnings,
+	})
+}
+
+func (s *Service) nextID(now time.Time, typ string) string {
+	prefix := now.UTC().Format("20060102") + "-"
+	n := s.cfg.Queue.CountProposalsWithPrefix(prefix) + 1
+	return fmt.Sprintf("%s%s-%04d", prefix, ops.ProposalIDPrefix(typ), n)
+}
+
+func contains(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "lnops": {
+      "command": "/opt/lnops/bin/lightning-mcp-server",
+      "args": [
+        "serve",
+        "--live=grpc",
+        "--ops",
+        "--profile=daily",
+        "--ops-db=/opt/lnops/data/ops.db",
+        "--kb-dir=/opt/lnops/agent/kb",
+        "--queue-dir=/opt/lnops/agent/proposals",
+        "--state-dir=/opt/lnops/agent/state",
+        "--halt-file=/opt/lnops/control/HALT",
+        "--guardrails=/opt/lnops/config/guardrails.yaml",
+        "--lnd-tlscert=/opt/lnops/agent/tls.cert",
+        "--lnd-macaroon=/opt/lnops/agent/readonly.macaroon"
+      ]
+    }
+  }
+}

@@ -156,6 +156,11 @@ func (d *Daemon) shutdownHandler() {
 
 // main is the entry point for the MCP LNC server daemon.
 func main() {
+	// lnops fork: serve / collect / execute subcommands (see opsmode.go).
+	if handled, code := runSubcommand(); handled {
+		os.Exit(code)
+	}
+
 	// Parse command line flags
 	var version = flag.Bool("version", false, "Show version information")
 	flag.Parse()

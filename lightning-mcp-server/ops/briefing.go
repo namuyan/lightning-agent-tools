@@ -1,0 +1,284 @@
+package ops
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+// TodoItem is one step for the agent, in the order it should be done.
+type TodoItem struct {
+	Step         int      `json:"step"`
+	Kind         string   `json:"kind"` // flag_human | recover | experiment_check | experiment_stop | experiment_conclude | postmortem | playbook_review | weekly_report | describe_alert
+	ChanID       string   `json:"chan_id,omitempty"`
+	Label        string   `json:"label,omitempty"`
+	CandidateIDs []string `json:"candidate_ids,omitempty"`
+	ExpID        string   `json:"exp_id,omitempty"`
+	Path         string   `json:"path,omitempty"`
+	Note         string   `json:"note,omitempty"`
+}
+
+// Briefing is the single payload returned by ops_get_briefing
+// (PROJECT.md §17.3).
+type Briefing struct {
+	RunID             string         `json:"run_id"`
+	Job               string         `json:"job"`
+	Halt              bool           `json:"halt"`
+	Now               string         `json:"now"`
+	Node              NodeStatus     `json:"node"`
+	HealthDate        string         `json:"health_date"`
+	HealthSummary     map[string]int `json:"health_summary"`
+	Budget            Budget         `json:"budget"`
+	Limits            map[string]any `json:"limits"`
+	AllowedActions    []string       `json:"allowed_actions"`
+	Todo              []TodoItem     `json:"todo"`
+	ActiveExperiments []any          `json:"active_experiments"`
+	PendingProposals  []any          `json:"pending_proposals"`
+	RecentResults     []any          `json:"recent_results"`
+	LastRun           *RunRecord     `json:"last_run"`
+	PlaybookTop       []string       `json:"playbook_top"`
+	Alert             *Alert         `json:"alert,omitempty"`
+	Views             []string       `json:"views,omitempty"`
+	KBFiles           []string       `json:"kb_files,omitempty"`
+	Warnings          []string       `json:"warnings,omitempty"`
+}
+
+// BriefingInput bundles what BuildBriefing needs.
+type BriefingInput struct {
+	Store  *Store
+	Queue  *Queue
+	KB     *KB
+	Job    Job
+	Now    time.Time
+	Limits Limits
+	Halt   bool
+}
+
+// NewRunID builds a run id.
+func NewRunID(job Job, now time.Time) string {
+	return fmt.Sprintf("run-%s-%s", now.UTC().Format("20060102-1504"), job)
+}
+
+// AllowedActions returns the action types allowed for a job given budget.
+func AllowedActions(job Job, b Budget) []string {
+	switch job {
+	case JobAlert:
+		return []string{}
+	}
+	acts := []string{ActionFeeUpdate, ActionInboundFeeUpdate, ActionMaxHTLCUpdate, ActionExperimentStop}
+	if b.RemainingSat > 0 {
+		acts = append(acts, ActionRebalance, ActionLoopOut, ActionLoopIn)
+	}
+	if job == JobWeekly {
+		acts = append(acts, ActionExperimentStart, ActionCloseChannel)
+		if b.RemainingSat > 0 {
+			acts = append(acts, ActionOpenChannel)
+		}
+	}
+	return acts
+}
+
+// PeerFileName returns the kb path for a peer, keyed by pubkey prefix (never
+// by alias, which is attacker-controlled text).
+func PeerFileName(pubkey string) string {
+	if len(pubkey) > 16 {
+		pubkey = pubkey[:16]
+	}
+	return "peers/" + pubkey + ".md"
+}
+
+// BuildBriefing assembles the briefing for one run.
+func BuildBriefing(in BriefingInput) (*Briefing, error) {
+	now := in.Now.UTC()
+	b := &Briefing{
+		RunID:             NewRunID(in.Job, now),
+		Job:               string(in.Job),
+		Halt:              in.Halt,
+		Now:               now.Format(time.RFC3339),
+		HealthSummary:     map[string]int{"healthy": 0, "watch": 0, "danger": 0, "critical": 0},
+		Todo:              []TodoItem{},
+		PlaybookTop:       []string{},
+		RecentResults:     []any{},
+		PendingProposals:  []any{},
+		ActiveExperiments: []any{},
+	}
+	if in.Halt {
+		b.Warnings = append(b.Warnings, "HALT is set: do only ops_end_run with summary \"Halted by operator.\"")
+	}
+
+	var err error
+	if b.Node, err = in.Store.NodeStatus(now); err != nil {
+		return nil, err
+	}
+	if b.Node.DataStale {
+		b.Warnings = append(b.Warnings, "node data is stale (collector not running?): prefer doing nothing and flag the human")
+	}
+	if b.Budget, err = in.Store.Budget(in.Limits.FixedMarginSat); err != nil {
+		return nil, err
+	}
+	b.AllowedActions = AllowedActions(in.Job, b.Budget)
+	b.Limits = map[string]any{
+		"max_proposals_per_run":     in.Limits.MaxProposals(in.Job),
+		"fee_step_max_pct":          in.Limits.FeeStepMaxPct,
+		"fee_min_ppm":               in.Limits.FeeMinPPM,
+		"fee_max_ppm":               in.Limits.FeeMaxPPM,
+		"inbound_min_ppm":           in.Limits.InboundMinPPM,
+		"min_change_interval_hours": in.Limits.MinChangeHours,
+	}
+
+	date, health, err := in.Store.LatestHealth()
+	if err != nil {
+		return nil, err
+	}
+	b.HealthDate = date
+	if date != "" && date < now.AddDate(0, 0, -1).Format("2006-01-02") {
+		b.Warnings = append(b.Warnings, "health data is older than 1 day: data missing for today")
+	}
+	for _, h := range health {
+		b.HealthSummary[string(h.Result.Label)]++
+	}
+
+	_, cands, err := in.Store.Candidates(date, "")
+	if err != nil {
+		return nil, err
+	}
+	candByChan := map[string][]string{}
+	for _, c := range cands {
+		candByChan[c.ChanID] = append(candByChan[c.ChanID], c.ID)
+	}
+
+	pending, _ := in.Queue.PendingProposals()
+	pendingChan := map[string]bool{}
+	for _, p := range pending {
+		pendingChan[p.Target.ChanID] = true
+		b.PendingProposals = append(b.PendingProposals, map[string]any{
+			"id": p.ID, "type": p.Type, "chan_id": p.Target.ChanID, "decision": p.Decision,
+		})
+	}
+
+	ledger, _ := in.Store.Ledger(now.Add(-7*24*time.Hour).Unix(), 30)
+	for _, e := range ledger {
+		b.RecentResults = append(b.RecentResults, map[string]any{
+			"proposal": e.ProposalID, "type": e.Type, "chan_id": e.ChanID,
+			"outcome": e.Verdict, "reason": e.Reason,
+			"at": time.Unix(e.TS, 0).UTC().Format("2006-01-02 15:04"),
+		})
+	}
+
+	b.LastRun = in.Queue.LastRun(string(in.Job))
+	b.PlaybookTop = playbookTop(in.KB, 10)
+
+	// ------------------------------------------------------------ todo
+	add := func(t TodoItem) {
+		t.Step = len(b.Todo) + 1
+		b.Todo = append(b.Todo, t)
+	}
+
+	if in.Job == JobAlert {
+		b.Alert = in.Queue.LatestAlert()
+		note := "no alert file found: describe current node status for the human"
+		if b.Alert != nil {
+			note = "describe this alert for the human (ops_flag_for_human); do not try to fix it"
+		}
+		chanID := ""
+		if b.Alert != nil {
+			chanID = b.Alert.ChanID
+		}
+		add(TodoItem{Kind: "describe_alert", ChanID: chanID, Note: note})
+		return b, nil
+	}
+
+	ids := make([]string, 0, len(health))
+	for id := range health {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		ri, rj := health[ids[i]].Result.Label.Rank(), health[ids[j]].Result.Label.Rank()
+		if ri != rj {
+			return ri > rj
+		}
+		return ids[i] < ids[j]
+	})
+	for _, id := range ids {
+		h := health[id]
+		switch h.Result.Label {
+		case HealthCritical:
+			add(TodoItem{Kind: "flag_human", ChanID: id, Label: string(h.Result.Label),
+				Note: strings.Join(h.Result.Reasons, "; ")})
+		case HealthDanger, HealthWatch:
+			if pendingChan[id] {
+				continue
+			}
+			t := TodoItem{Kind: "recover", ChanID: id, Label: string(h.Result.Label),
+				CandidateIDs: candByChan[id]}
+			if len(t.CandidateIDs) == 0 {
+				t.Note = "no candidate (recent policy change or no zero-cost option): do nothing, mention in summary"
+			}
+			add(t)
+		}
+	}
+
+	exps, _ := in.Store.Experiments("running")
+	today := now.Format("2006-01-02")
+	for _, e := range exps {
+		b.ActiveExperiments = append(b.ActiveExperiments, e)
+		switch {
+		case e.StopConditionMet:
+			add(TodoItem{Kind: "experiment_stop", ExpID: e.ID, ChanID: e.ChanID,
+				Note: "stop condition met: submit a free-form experiment_stop proposal with action {\"exp_id\": \"" + e.ID + "\"}"})
+		case in.Job == JobWeekly && e.EndDate != "" && e.EndDate <= today:
+			add(TodoItem{Kind: "experiment_conclude", ExpID: e.ID, ChanID: e.ChanID, Path: e.KBPath,
+				Note: "experiment ended: write conclusion supported / not_supported / inconclusive"})
+		case in.Job == JobDaily:
+			add(TodoItem{Kind: "experiment_check", ExpID: e.ID, ChanID: e.ChanID,
+				Note: "write one ops_experiment_note with today's numbers"})
+		}
+	}
+
+	if in.Job == JobWeekly {
+		closed, _ := in.Store.ClosedSince(now.Add(-8 * 24 * time.Hour).Unix())
+		for _, c := range closed {
+			if c.CloseInitiator == "remote" && c.Postmortem == "" {
+				add(TodoItem{Kind: "postmortem", ChanID: c.ChanID, Path: PeerFileName(c.PeerPubkey),
+					Note: "peer closed this channel: record why it was likely closed"})
+			}
+		}
+		add(TodoItem{Kind: "playbook_review", Path: "playbook.md",
+			Note: "update rules only from concluded experiments; never raise to high from one experiment"})
+		year, week := now.ISOWeek()
+		add(TodoItem{Kind: "weekly_report", Path: fmt.Sprintf("reports/weekly/%d-W%02d.md", year, week)})
+		for v := range QueryableViews {
+			b.Views = append(b.Views, v)
+		}
+		sort.Strings(b.Views)
+		b.KBFiles = in.KB.List()
+	}
+
+	if len(b.Todo) > 25 {
+		b.Warnings = append(b.Warnings, fmt.Sprintf("todo truncated from %d to 25 items", len(b.Todo)))
+		b.Todo = b.Todo[:25]
+	}
+	return b, nil
+}
+
+func playbookTop(kb *KB, n int) []string {
+	out := []string{}
+	if kb == nil {
+		return out
+	}
+	content, _, err := kb.Read("playbook.md")
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(content, "\n") {
+		l := strings.TrimSpace(line)
+		if strings.HasPrefix(l, "- [") {
+			out = append(out, strings.TrimPrefix(l, "- "))
+			if len(out) >= n {
+				break
+			}
+		}
+	}
+	return out
+}

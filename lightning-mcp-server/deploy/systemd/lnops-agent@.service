@@ -1,0 +1,26 @@
+# Instance name = job: lnops-agent@daily / lnops-agent@weekly / lnops-agent@alert
+#
+# AGENT_RUNNER is the MCP-capable runner for the Muse model (PROJECT.md §12:
+# still to be decided). It must be configured with exactly one MCP server:
+#
+#   /opt/lnops/bin/lightning-mcp-server serve --live=grpc --ops --profile=%i ...
+#
+# (see deploy/agent/mcp.json.example) and with shell, file and web tools
+# DISABLED. The prompt is AGENT.md plus "Run the %i job."
+[Unit]
+Description=lnops agent run (%i)
+After=lnops-collect.service
+
+[Service]
+Type=oneshot
+User=lnagent
+Group=lnops
+UMask=0027
+EnvironmentFile=/opt/lnops/agent/runner.env
+ExecStart=/bin/sh -c 'exec "$AGENT_RUNNER" --mcp-config /opt/lnops/agent/mcp-%i.json --prompt-file /opt/lnops/agent/AGENT.md --message "Run the %i job."'
+TimeoutStartSec=20min
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/lnops/agent/proposals /opt/lnops/agent/state /opt/lnops/agent/kb
+ProtectHome=true
+PrivateTmp=true

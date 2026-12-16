@@ -1,0 +1,10 @@
+[Unit]
+Description=lnops agent weekly job
+
+[Timer]
+OnCalendar=Mon *-*-* 04:20
+Persistent=true
+Unit=lnops-agent@weekly.service
+
+[Install]
+WantedBy=timers.target

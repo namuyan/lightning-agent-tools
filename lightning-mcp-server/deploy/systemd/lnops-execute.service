@@ -1,0 +1,23 @@
+[Unit]
+Description=lnops executor (validates queued proposals, applies guardrails)
+After=lnd.service
+
+[Service]
+Type=oneshot
+User=lnexec
+Group=lnops
+UMask=0027
+ExecStart=/opt/lnops/bin/lightning-mcp-server execute \
+  --ops-db=/opt/lnops/data/ops.db \
+  --queue-dir=/opt/lnops/agent/proposals \
+  --approvals-dir=/opt/lnops/approvals \
+  --halt-file=/opt/lnops/control/HALT \
+  --guardrails=/opt/lnops/config/guardrails.yaml \
+  --lnd-tlscert=/opt/lnops/executor/tls.cert \
+  --lnd-macaroon=/opt/lnops/executor/macaroons/policy.macaroon \
+  run
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/lnops/data /opt/lnops/agent/proposals /opt/lnops/approvals /opt/lnops/control
+ProtectHome=true
+PrivateTmp=true

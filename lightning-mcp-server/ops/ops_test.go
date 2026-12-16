@@ -1,0 +1,255 @@
+package ops
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func baseMetrics() ChannelMetrics {
+	return ChannelMetrics{
+		ChanID: "900000000000000001", PeerPubkey: "02aa", CapacitySat: 1_000_000,
+		LocalSat: 500_000, RemoteSat: 500_000, Active: true, AgeDays: 100,
+		DaysSinceFwdOut: 1, DaysSinceFwdIn: 2, PeerUptime7dPct: 100, PeerOnline: true,
+		MinHTLCExpiryDelta: -1, FeePPM: 400, HoursSinceChange: -1,
+	}
+}
+
+func TestScoreHealth(t *testing.T) {
+	th := DefaultHealthThresholds()
+	cases := []struct {
+		name string
+		mod  func(*ChannelMetrics)
+		want HealthLabel
+	}{
+		{"healthy", func(m *ChannelMetrics) {}, HealthHealthy},
+		{"idle14", func(m *ChannelMetrics) { m.DaysSinceFwdIn = 15 }, HealthWatch},
+		{"idle30", func(m *ChannelMetrics) { m.DaysSinceFwdOut = 31 }, HealthDanger},
+		{"never-forwarded-old", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn = -1, -1 }, HealthDanger},
+		{"never-forwarded-new", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn, m.AgeDays = -1, -1, 3 }, HealthHealthy},
+		{"band7", func(m *ChannelMetrics) { m.DaysOutsideMild = 7 }, HealthWatch},
+		{"band14severe", func(m *ChannelMetrics) { m.DaysOutsideMild, m.DaysOutsideSevere = 20, 14 }, HealthDanger},
+		{"uptime97", func(m *ChannelMetrics) { m.PeerUptime7dPct = 97 }, HealthWatch},
+		{"uptime90", func(m *ChannelMetrics) { m.PeerUptime7dPct = 90 }, HealthDanger},
+		{"stuck", func(m *ChannelMetrics) { m.StuckHTLCs = 1 }, HealthCritical},
+		{"expiry", func(m *ChannelMetrics) { m.MinHTLCExpiryDelta = 10 }, HealthCritical},
+		{"peer-disabled", func(m *ChannelMetrics) { m.PeerPolicyDisabled = true }, HealthCritical},
+		{"peer-disabled-offline", func(m *ChannelMetrics) { m.PeerPolicyDisabled, m.PeerOnline = true, false }, HealthHealthy},
+		{"inactive-long", func(m *ChannelMetrics) { m.Active, m.InactiveHours = false, 30 }, HealthCritical},
+	}
+	for _, c := range cases {
+		m := baseMetrics()
+		c.mod(&m)
+		got := ScoreHealth(m, th)
+		if got.Label != c.want {
+			t.Errorf("%s: got %s want %s (%v)", c.name, got.Label, c.want, got.Reasons)
+		}
+	}
+}
+
+func TestTrailingDaysOutside(t *testing.T) {
+	r := []float64{0.5, 0.95, 0.5, 0.85, 0.92, 0.97}
+	if n := TrailingDaysOutside(r, 0.2, 0.8); n != 3 {
+		t.Fatalf("mild: %d", n)
+	}
+	if n := TrailingDaysOutside(r, 0.1, 0.9); n != 2 {
+		t.Fatalf("severe: %d", n)
+	}
+}
+
+func TestLimitsSteps(t *testing.T) {
+	l := DefaultLimits()
+	if got := l.FeeDown(400); got != 300 {
+		t.Fatalf("down 400: %d", got)
+	}
+	if got := l.FeeDown(1); got != 0 {
+		t.Fatalf("down 1: %d", got)
+	}
+	if got := l.FeeUp(400); got != 500 {
+		t.Fatalf("up 400: %d", got)
+	}
+	if got := l.FeeUp(0); got != 50 {
+		t.Fatalf("up 0: %d", got)
+	}
+	if got := l.FeeUp(2400); got != 2500 {
+		t.Fatalf("up cap: %d", got)
+	}
+}
+
+func TestGenerateFeeCandidates(t *testing.T) {
+	l := DefaultLimits()
+	heavy := baseMetrics()
+	heavy.ChanID, heavy.LocalSat, heavy.DaysOutsideMild, heavy.InboundFeePPM = "1", 900_000, 8, -50
+	light := baseMetrics()
+	light.ChanID, light.LocalSat, light.DaysOutsideMild, light.Flow7dOutSat = "2", 100_000, 8, 5000
+	idle := baseMetrics()
+	idle.ChanID, idle.DaysSinceFwdOut = "3", 20
+	recent := baseMetrics()
+	recent.ChanID, recent.DaysSinceFwdOut, recent.HoursSinceChange = "4", 20, 3
+	healthy := baseMetrics()
+	healthy.ChanID = "5"
+
+	ms := []ChannelMetrics{heavy, light, idle, recent, healthy}
+	h := map[string]HealthResult{}
+	for _, m := range ms {
+		h[m.ChanID] = ScoreHealth(m, DefaultHealthThresholds())
+	}
+	cs := GenerateFeeCandidates("2026-12-16", ms, h, l)
+	byChan := map[string][]Candidate{}
+	for _, c := range cs {
+		byChan[c.ChanID] = append(byChan[c.ChanID], c)
+		if !strings.HasPrefix(c.ID, "cand-20261216-") {
+			t.Fatalf("bad id %s", c.ID)
+		}
+	}
+	if len(byChan["1"]) != 2 || byChan["1"][0].Action["fee_ppm"] != int64(300) {
+		t.Fatalf("heavy: %+v", byChan["1"])
+	}
+	if len(byChan["2"]) != 2 || byChan["2"][0].Action["inbound_fee_ppm"] != int64(-50) {
+		t.Fatalf("light: %+v", byChan["2"])
+	}
+	if len(byChan["3"]) != 1 || byChan["3"][0].Reason != "idle_lower_fee" {
+		t.Fatalf("idle: %+v", byChan["3"])
+	}
+	if len(byChan["4"]) != 0 || len(byChan["5"]) != 0 {
+		t.Fatalf("recent/healthy should have none")
+	}
+}
+
+func testCandidate() Candidate {
+	return Candidate{
+		ID: "cand-20261216-0001", ChanID: "1", Type: ActionFeeUpdate,
+		Action:  map[string]any{"fee_ppm": int64(300)},
+		Current: map[string]any{"fee_ppm": int64(400)},
+		Facts:   map[string]any{"local_ratio": 0.9}, ExpectedEffect: "x",
+	}
+}
+
+func TestExpandShort(t *testing.T) {
+	now := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+	c := testCandidate()
+	good := ShortProposal{FromCandidate: c.ID, Decision: "accept",
+		Rationale: "Watch: idle 16 days, local ratio 0.86.", ReviewAfterDays: 7}
+	p, err := ExpandShort(good, c, "20261216-fee-0001", "run-x", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.ReviewAfter != "2026-12-23" || p.Action["fee_ppm"] != int64(300) {
+		t.Fatalf("expand: %+v", p)
+	}
+	if err := ValidateFull(p); err != nil {
+		t.Fatalf("full: %v", err)
+	}
+
+	bad := good
+	bad.Rationale = "Looks idle, lower it."
+	if _, err := ExpandShort(bad, c, "id", "r", now); err == nil ||
+		!strings.Contains(err.Error(), "at least 2 numbers") {
+		t.Fatalf("want numbers error, got %v", err)
+	}
+
+	mod := good
+	mod.Decision, mod.Modifications = "modify", map[string]any{"fee_ppm": 350.0}
+	p, err = ExpandShort(mod, c, "id", "r", now)
+	if err != nil || p.Action["fee_ppm"] != int64(350) {
+		t.Fatalf("modify ok: %v %+v", err, p.Action)
+	}
+	mod.Modifications = map[string]any{"fee_ppm": 200.0}
+	if _, err := ExpandShort(mod, c, "id", "r", now); err == nil {
+		t.Fatal("modify larger than candidate must fail")
+	}
+	mod.Modifications = map[string]any{"base_fee_msat": 0.0}
+	if _, err := ExpandShort(mod, c, "id", "r", now); err == nil {
+		t.Fatal("modify unknown key must fail")
+	}
+
+	skip := ShortProposal{FromCandidate: c.ID, Decision: "skip",
+		Rationale: "Skip: rejected 2 days ago for 25% step."}
+	if _, err := ExpandShort(skip, c, "id", "r", now); err != nil {
+		t.Fatalf("skip: %v", err)
+	}
+}
+
+func TestValidateFree(t *testing.T) {
+	p := FreeProposal{Type: ActionFeeUpdate, Target: Target{ChanID: "1"},
+		Action: map[string]any{"fee_ppm": 300}, Rationale: "flow 1900000 sat out in 7 days, ratio 0.18",
+		Evidence:       []Evidence{{Source: "ops_get_channel", ChanID: "1", Field: "flow_7d.out_sat", Value: 1900000}},
+		ExpectedEffect: "slow drain by 30%", ReviewAfterDays: 7}
+	if err := ValidateFree(p, AllowedActions(JobWeekly, Budget{})); err != nil {
+		t.Fatal(err)
+	}
+	p.Type = ActionOpenChannel
+	if err := ValidateFree(p, AllowedActions(JobWeekly, Budget{})); err == nil {
+		t.Fatal("open_channel must be refused without budget")
+	}
+}
+
+func TestKBResolve(t *testing.T) {
+	dir := t.TempDir()
+	kb := NewKB(dir)
+	for _, bad := range []string{"../x.md", "/etc/passwd", "a/../../x.md", ".git/config.md", "x.txt", ""} {
+		if _, err := kb.Resolve(bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
+	}
+	if err := kb.Write("peers/abc.md", "# hi\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := kb.Append("kb/peers/abc.md", "- note 1"); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := kb.Read("peers/abc.md")
+	if err != nil || got != "# hi\n- note 1\n" {
+		t.Fatalf("read: %q %v", got, err)
+	}
+	if err := os.Symlink("/etc", filepath.Join(dir, "link")); err == nil {
+		if _, err := kb.Resolve("link/passwd.md"); err == nil {
+			t.Fatal("symlink must be refused")
+		}
+	}
+	if l := kb.List(); len(l) != 1 || l[0] != "peers/abc.md" {
+		t.Fatalf("list: %v", l)
+	}
+}
+
+func TestQueueRoundTrip(t *testing.T) {
+	q := &Queue{ProposalDir: filepath.Join(t.TempDir(), "p"), StateDir: t.TempDir()}
+	p := Proposal{ID: "20261216-fee-0001", Type: ActionFeeUpdate, Target: Target{ChanID: "1"}}
+	if _, err := q.SubmitProposal(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.SubmitProposal(p); err == nil {
+		t.Fatal("duplicate must fail")
+	}
+	ps, _ := q.PendingProposals()
+	if len(ps) != 1 || q.CountProposalsWithPrefix("20261216-") != 1 {
+		t.Fatalf("pending: %v", ps)
+	}
+	_ = q.SaveRun(RunRecord{RunID: "a", Job: "daily", EndedAt: time.Unix(1, 0)})
+	_ = q.SaveRun(RunRecord{RunID: "b", Job: "daily", EndedAt: time.Unix(2, 0)})
+	if r := q.LastRun("daily"); r == nil || r.RunID != "b" {
+		t.Fatalf("lastrun: %+v", r)
+	}
+}
+
+func TestChanHeight(t *testing.T) {
+	id := uint64(870000)<<40 | uint64(12)<<16 | 1
+	if h := ChanHeight(formatUint(id)); h != 870000 {
+		t.Fatalf("height %d", h)
+	}
+}
+
+func formatUint(v uint64) string {
+	var b [20]byte
+	i := len(b)
+	for v >= 10 {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+	}
+	i--
+	b[i] = byte('0' + v)
+	return string(b[i:])
+}

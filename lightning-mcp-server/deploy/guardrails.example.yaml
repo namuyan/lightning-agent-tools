@@ -1,0 +1,41 @@
+# /opt/lnops/config/guardrails.yaml
+# Owner: root:lnops 0640. lnagent and lncollect may READ it; only the human edits it.
+# Every value here is enforced in code by `execute` (PROJECT.md P3).
+# serve and collect read the same file so candidates stay inside the limits.
+
+# Keep true until the dry-run week (PROJECT.md §17.5) has been reviewed.
+dry_run: true
+
+limits:
+  max_proposals_daily: 5
+  max_proposals_weekly: 8
+  fee_step_max_pct: 25          # max relative change per fee update
+  fee_step_from_zero_ppm: 50    # first step when the current fee is 0
+  fee_min_ppm: 0
+  fee_max_ppm: 2500
+  inbound_min_ppm: -500         # inbound fee: discounts only (<= 0)
+  inbound_step_ppm: 50
+  min_change_interval_hours: 24 # per channel, any policy change
+  fixed_margin_sat: 0           # TODO(§12): liquidity budget margin
+
+health:
+  watch_idle_days: 14
+  danger_idle_days: 30
+  watch_band_days: 7            # ratio outside 20-80% for N days -> watch
+  danger_band_days: 14          # ratio outside 10-90% for N days -> danger
+  healthy_uptime_pct: 99
+  danger_uptime_pct: 95
+  critical_inactive_hours: 24
+  critical_htlc_expiry_blocks: 40
+  grace_days: 7                 # new channels are not judged on idleness
+
+max_htlc_min_pct: 10
+max_htlc_max_pct: 99
+max_base_fee_msat: 1000
+
+# Only policy changes can be automatic in this phase.
+auto_actions: [fee_update, inbound_fee_update, max_htlc_update]
+approval_actions: [rebalance, loop_out, loop_in, open_channel, close_channel, experiment_start, experiment_stop]
+
+# Create the HALT file after this many lnd errors in one executor run.
+halt_after_errors: 3

@@ -1,0 +1,10 @@
+[Unit]
+Description=lnops agent daily job (after the 02:00 derivation)
+
+[Timer]
+OnCalendar=*-*-* 03:10
+Persistent=true
+Unit=lnops-agent@daily.service
+
+[Install]
+WantedBy=timers.target
