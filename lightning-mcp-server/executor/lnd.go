@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
@@ -130,4 +131,97 @@ func (n *LndNode) ApplyPolicy(ctx context.Context, cur CurrentPolicy, p ops.Prop
 		return fmt.Errorf("update failed: %s %s", f.Reason.String(), f.UpdateError)
 	}
 	return nil
+}
+
+// txidString renders lnd's little-endian txid bytes as the usual hex string.
+func txidString(b []byte) string {
+	r := make([]byte, len(b))
+	for i := range b {
+		r[len(b)-1-i] = b[i]
+	}
+	return hex.EncodeToString(r)
+}
+
+func (n *LndNode) ensureConnected(ctx context.Context, pubkey string) error {
+	peers, err := n.LN.ListPeers(ctx, &lnrpc.ListPeersRequest{})
+	if err != nil {
+		return err
+	}
+	for _, p := range peers.Peers {
+		if p.PubKey == pubkey {
+			return nil
+		}
+	}
+	info, err := n.LN.GetNodeInfo(ctx, &lnrpc.NodeInfoRequest{PubKey: pubkey})
+	if err != nil {
+		return fmt.Errorf("node %s not in graph: %w", pubkey, err)
+	}
+	var lastErr error = fmt.Errorf("node has no address")
+	for _, a := range info.GetNode().GetAddresses() {
+		_, lastErr = n.LN.ConnectPeer(ctx, &lnrpc.ConnectPeerRequest{
+			Addr: &lnrpc.LightningAddress{Pubkey: pubkey, Host: a.Addr}, Timeout: 30,
+		})
+		if lastErr == nil || strings.Contains(lastErr.Error(), "already connected") {
+			return nil
+		}
+	}
+	return fmt.Errorf("could not connect to %s: %w", pubkey, lastErr)
+}
+
+// OpenChannel implements ChannelOps. It returns the funding txid and the
+// on-chain fee from the wallet (0 if not found yet).
+func (n *LndNode) OpenChannel(ctx context.Context, pubkey string, amt, satPerVB int64) (string, int64, error) {
+	pk, err := hex.DecodeString(pubkey)
+	if err != nil || len(pk) != 33 {
+		return "", 0, fmt.Errorf("bad pubkey")
+	}
+	if err := n.ensureConnected(ctx, pubkey); err != nil {
+		return "", 0, err
+	}
+	cp, err := n.LN.OpenChannelSync(ctx, &lnrpc.OpenChannelRequest{
+		NodePubkey: pk, LocalFundingAmount: amt, SatPerVbyte: uint64(satPerVB), Private: false,
+	})
+	if err != nil {
+		return "", 0, err
+	}
+	txid := cp.GetFundingTxidStr()
+	if txid == "" {
+		txid = txidString(cp.GetFundingTxidBytes())
+	}
+	var fee int64
+	if txs, err := n.LN.GetTransactions(ctx, &lnrpc.GetTransactionsRequest{StartHeight: 0, EndHeight: -1}); err == nil {
+		for _, t := range txs.Transactions {
+			if t.TxHash == txid {
+				fee = t.TotalFees
+			}
+		}
+	}
+	return txid, fee, nil
+}
+
+// CloseChannel implements ChannelOps (cooperative only; never forced). It
+// returns once the closing transaction is broadcast.
+func (n *LndNode) CloseChannel(ctx context.Context, channelPoint string, satPerVB int64) (string, error) {
+	cp, err := chanPoint(channelPoint)
+	if err != nil {
+		return "", err
+	}
+	stream, err := n.LN.CloseChannel(ctx, &lnrpc.CloseChannelRequest{
+		ChannelPoint: cp, Force: false, SatPerVbyte: uint64(satPerVB),
+	})
+	if err != nil {
+		return "", err
+	}
+	for {
+		upd, err := stream.Recv()
+		if err != nil {
+			return "", err
+		}
+		switch u := upd.Update.(type) {
+		case *lnrpc.CloseStatusUpdate_ClosePending:
+			return txidString(u.ClosePending.Txid), nil
+		case *lnrpc.CloseStatusUpdate_ChanClose:
+			return txidString(u.ChanClose.ClosingTxid), nil
+		}
+	}
 }

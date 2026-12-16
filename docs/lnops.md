@@ -8,13 +8,14 @@ Goal: keep channels from being closed by peers, keep liquidity costs roughly
 equal to routing income over 90 days, and learn from small experiments, with
 an LLM agent that can **only read and propose**.
 
-## One binary, three modes
+## One binary, four modes
 
 | Mode | OS user | Credentials | Does |
 |---|---|---|---|
 | `serve` | `lnagent` | `readonly.macaroon`, `ops.db` read-only (`mode=ro`) | MCP server for the agent: `ops_*` tools (+ optional `node_*` live checks) |
 | `collect` | `lncollect` | `readonly.macaroon`, `ops.db` read-write | Polls lnd, writes `ops.db`, daily health scores + fee candidates, alerts |
-| `execute` | `lnexec` | restricted macaroon (`GetInfo`, `GetChanInfo`, `UpdateChannelPolicy`) | Re-validates queued proposals, applies `guardrails.yaml`, executes / queues for approval / rejects, writes the ledger. **No MCP.** |
+| `execute` | `lnexec` | restricted lnd macaroon, loopd macaroon, rebalancer, LNDg password | Re-validates queued proposals, applies `guardrails.yaml`, executes / queues for approval / rejects, writes the ledger. Also: Loop quotes (`quotes`), A/B groups (`ab-assign`, `ab-sync`). **No MCP.** |
+| `notify` | `lnexec` | `notify.yaml` (Telegram / SMTP / webhook secrets) | Sends alerts, agent flags and approval requests; optional Telegram `/approve` `/reject` `/halt` from one chat |
 
 Running the binary without a subcommand keeps the upstream behaviour (LNC
 read-only MCP server).
@@ -22,7 +23,8 @@ read-only MCP server).
 ```
 lightning-mcp-server serve   --live=grpc|lnc|none --ops --profile=daily|weekly|alert ...
 lightning-mcp-server collect [--once=node|channels|htlcs|policies|closed|forwards|fees|derive|all] [--init-db] ...
-lightning-mcp-server execute [flags] run | list | approve <id> | reject <id> <reason...>
+lightning-mcp-server execute [flags] run | list | approve <id> | reject <id> <reason...> | quotes | ab-assign | ab-sync
+lightning-mcp-server notify  [flags] watch | test
 ```
 
 ## Code layout
@@ -37,7 +39,10 @@ and two `go.mod` lines that promote already-present indirect dependencies
 | `ops/mcptools/` | The 12 `ops_*` MCP tools (§16.2) and `--profile` filtering |
 | `nodegrpc/` | Direct gRPC dial with TLS + macaroon (refuses `admin.macaroon`), read-only `node_*` tools |
 | `collector/` | Polling jobs (§4.2), daily derivation, alerts |
-| `executor/` | Guardrails (YAML), evaluation, queue processing, approvals, HALT, lnd policy updates |
+| `executor/` | Guardrails (YAML), evaluation, queue processing, approvals, HALT; lnd policy/open/close, Loop swaps, external rebalancer, experiments, A/B pairing |
+| `loopclient/` | loopd REST client (no extra Go dependencies) |
+| `lndgclient/` | LNDg API client (per-channel `auto_fees`) |
+| `notify/` | Telegram / SMTP / webhook delivery and Telegram commands |
 | `opsmode.go` | Subcommand wiring |
 | `deploy/` | `guardrails.example.yaml`, systemd units, MCP config example, `AGENT.md`, kb templates |
 
@@ -62,11 +67,11 @@ Change them in `guardrails.yaml` or with flags.
 | DB | SQLite (`modernc.org/sqlite`, pure Go, no CGO). Rollback journal (not WAL) so the agent can open it read-only. |
 | lnd connection | Direct gRPC with `readonly.macaroon` (LNC tools still available with `--live=lnc`). |
 | LNDg | **Not required.** The collector reads forwards, policies and closes directly from lnd, so Phase 0 can start before LNDg is installed. LNDg (A/B control group, failed HTLC stream) can be added later. |
-| Executor | `dry_run: true` by default. Only `fee_update`, `inbound_fee_update`, `max_htlc_update` can be automatic; everything else goes to `approvals/pending`. Approved non-policy actions are recorded but must be executed by hand (no Loop / rebalance / open executor yet). |
+| Executor | `dry_run: true` by default. Automatic: fee / inbound fee / `max_htlc` changes and experiment start/stop. Rebalance, Loop, open and close always wait for approval (`approval_actions`); open/close can never be automatic. |
 | HALT / MAINTENANCE | `/opt/lnops/control/HALT` and `/opt/lnops/control/MAINTENANCE` (PROJECT.md §14 says `config/HALT`; moved to a separate directory so that `lnexec` can create HALT without write access to the directory holding `guardrails.yaml`). |
 | Peer kb files | Named by pubkey prefix (`kb/peers/<16 hex>.md`), never by alias (aliases are attacker-controlled). |
 | Candidates | Generated once per local day after `--derive-hour` (default 02:00) so ids stay stable for the agent. Valid for that day only. |
-| Notifications | Not decided (§12). `collect --alert-cmd=<program>` runs the program with the alert JSON path; agent flags are JSON files in `state/flags/`. |
+| Notifications | Telegram (with optional commands), SMTP e-mail and a generic webhook (ntfy). Configure one or more in `notify.yaml`. |
 
 ## Health rules (initial thresholds, `guardrails.yaml: health`)
 
@@ -151,12 +156,46 @@ sudo -u lnexec touch /opt/lnops/control/HALT                     # stop all auto
 sudo -u lncollect touch /opt/lnops/control/MAINTENANCE           # planned downtime (needs group write or sudo)
 ```
 
-## Status / not implemented yet
+## Liquidity, channels, experiments, A/B and notifications
 
-- Loop quotes (`loop_quotes`) and Loop / rebalance execution (Phase 2).
-- Failed-HTLC collection (`failed_htlcs`; needs the router HTLC event stream or LNDg).
-- Graph summary and open/close candidates (Phase 3).
-- Experiment lifecycle in the executor (`experiment_start/stop` go to approvals; the
-  `experiments` table is maintained by hand for now).
-- LNDg A/B control group (§7.3).
-- Notification channel for approvals (§6.5).
+| Feature | How it works |
+|---|---|
+| Failed HTLCs | `collect` subscribes to lnd's HTLC event stream (readonly macaroon) and stores link failures with their `FailureDetail` (`INSUFFICIENT_BALANCE`, ...) in `failed_htlcs`. |
+| Actual liquidity costs | `liquidity_costs` is the budget's source of truth: circular rebalances are reconciled from lnd payments to ourselves (`collect`, job `payments`), Loop swaps from loopd `ListSwaps` (`execute quotes`), opens from the funding tx fee. Executor estimates are replaced by actual values. |
+| Rebalance candidates | Local ≤ 20 % for ≥ 7 days, watch/danger, and the channel earns (30 d outflow or insufficient-balance failures). Source = a channel ≥ 60 % local. Max fee = target fee ppm × `rebalance_fee_factor` (0.8), within budget and the 24 h rebalance cap. Executed with `rebalance_cmd` (e.g. rebalance-lnd). |
+| Loop candidates | Loop Out for local ≥ 80 % channels with inbound flow; Loop In (last hop = that peer) for local ≤ 20 % when no rebalance source exists. Costs from the newest quotes (`execute quotes`, every 6 h), stored as the worst case the executor enforces: swap fee + 3 × miner fee + routing caps. The executor re-quotes before each swap and refuses if the worst case exceeds `max_cost_sat`. |
+| Close candidates | Danger channels idle ≥ `close_idle_days` (or peer uptime < 80 % and idle ≥ 30 d), never top-20 % channels. Cooperative only. |
+| Open candidates | Only when no channel is danger/critical, budget remains and on-chain fees ≤ `open_max_sat_per_vb`. Demand-driven: ≥ 5 insufficient-balance failures in 30 d on a reliable peer with payback ≤ `open_max_payback_days`. Up to 2 exploratory candidates from the daily graph summary (top nodes by capacity, ≥ 50 channels). |
+| Approval | Rebalance / Loop / open / close go to `approvals/pending`; static limits are checked before queueing and again at approval time with fresh data. |
+| Experiments | `experiment_start` (weekly, one variable, healthy non-top-20 % channel, ≤ 2 running) is applied automatically and recorded with the baseline policy; the collector flags the stop condition when the channel falls to danger/critical and marks experiments `ended` after their end date; `experiment_stop` reverts to the baseline (exempt from step limits, not from absolute bounds) and records the conclusion. Start/stop are notified. |
+| A/B (§7.3) | `execute ab-assign` pairs channels by capacity and 30 d volume (excluding danger/critical, experiments and top-20 %) and splits each pair A/B. `execute ab-sync` sets LNDg `auto_fees` on for A and off for everything else (`LNDG_URL`, `LNDG_USER`, `LNDG_PASSWORD_FILE`). Group A gets no candidates and the executor rejects any change to it. Compare with view `v_ab_compare`. Enable `AF-Enabled` in LNDg once. |
+| Notifications | `notify watch` (as `lnexec`) sends new files from `state/alerts` (collector) and `state/flags` (agent and executor: approvals needed, executions, failures, HALT). Telegram commands are opt-in and accepted only from the configured chat. `lnops-alert.path` starts the agent's alert job when an alert file appears. |
+
+### Credentials for the executor
+
+```bash
+# lnd: one macaroon for policy changes and approved channel operations
+lncli bakemacaroon --save_to /tmp/executor.macaroon \
+  uri:/lnrpc.Lightning/GetInfo uri:/lnrpc.Lightning/GetChanInfo uri:/lnrpc.Lightning/UpdateChannelPolicy \
+  uri:/lnrpc.Lightning/ListPeers uri:/lnrpc.Lightning/GetNodeInfo uri:/lnrpc.Lightning/ConnectPeer \
+  uri:/lnrpc.Lightning/OpenChannelSync uri:/lnrpc.Lightning/CloseChannel uri:/lnrpc.Lightning/GetTransactions
+sudo install -o lnexec -m 0400 /tmp/executor.macaroon /opt/lnops/executor/macaroons/ && rm /tmp/executor.macaroon
+
+# loopd has no restricted macaroons: copy loop.macaroon for lnexec only
+sudo install -o lnexec -m 0400 ~/.loop/mainnet/loop.macaroon /opt/lnops/executor/macaroons/loop.macaroon
+sudo install -o lnexec -m 0444 ~/.loop/mainnet/tls.cert /opt/lnops/executor/loop-tls.cert
+
+# notifications
+sudo install -o lnexec -m 0400 lightning-mcp-server/deploy/notify.example.yaml /opt/lnops/executor/notify.yaml  # then edit
+sudo -u lnexec lightning-mcp-server notify --config /opt/lnops/executor/notify.yaml test
+sudo systemctl enable --now lnops-notify.service lnops-quotes.timer lnops-alert.path
+```
+
+## Not implemented / known limits
+
+- Nostr DM notifications (NIP-17 needs NIP-44 encryption and gift wrapping; use Telegram, e-mail or an ntfy webhook for now).
+- Exploratory open candidates use a simple capacity ranking, not centrality or route overlap.
+- `max_htlc` candidates (EXP-005) are not generated; `max_htlc_update` can still be proposed free-form in the weekly job.
+- Rebalance cost per run is reconciled from lnd payments every 15 min, so the 24 h rebalance cap can lag by one collector cycle.
+- The Loop worst-case model (3 × miner fee) is stricter than the loop CLI (250 × sweep fee); a swap may be refused during fee spikes. That is intended.
+- Not tested against a live node yet: run everything with `dry_run: true` and approvals first.

@@ -22,10 +22,10 @@ jobs:
           go-version: "1.24.5"
           cache-dependency-path: lightning-mcp-server/go.sum
       - name: gofmt
-        run: test -z "$(gofmt -l ops nodegrpc collector executor opsmode.go daemon.go)"
+        run: test -z "$(gofmt -l ops nodegrpc collector executor loopclient lndgclient notify opsmode.go daemon.go)"
       - name: build
         run: go build ./...
       - name: vet
-        run: go vet ./ops/... ./nodegrpc/... ./collector/... ./executor/... .
+        run: go vet ./ops/... ./nodegrpc/... ./collector/... ./executor/... ./loopclient/... ./lndgclient/... ./notify/... .
       - name: test
         run: go test -count=1 ./...

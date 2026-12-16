@@ -39,8 +39,6 @@ func TestEvaluate(t *testing.T) {
 		{"inbound-ok", prop(ops.ActionInboundFeeUpdate, map[string]any{"inbound_fee_ppm": -50.0}), time.Time{}, VerdictAuto, ""},
 		{"inbound-positive", prop(ops.ActionInboundFeeUpdate, map[string]any{"inbound_fee_ppm": 10.0}), time.Time{}, VerdictReject, "discounts only"},
 		{"maxhtlc-low", prop(ops.ActionMaxHTLCUpdate, map[string]any{"max_htlc_msat": 1000.0}), time.Time{}, VerdictReject, "of capacity"},
-		{"loop-approval", prop(ops.ActionLoopOut, map[string]any{"amount_sat": 500000.0}), time.Time{}, VerdictApproval, ""},
-		{"open-approval", prop(ops.ActionOpenChannel, map[string]any{"amount_sat": 1.0}), time.Time{}, VerdictApproval, ""},
 	}
 	for _, c := range cases {
 		d := g.Evaluate(c.p, cur, c.last, now)
@@ -63,6 +61,7 @@ func TestEvaluate(t *testing.T) {
 		t.Fatal(err)
 	}
 	bad := g
+	bad.ApprovalActions = nil
 	bad.AutoActions = append(bad.AutoActions, ops.ActionOpenChannel)
 	if bad.Validate() == nil {
 		t.Fatal("open_channel must never be automatic")

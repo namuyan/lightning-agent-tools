@@ -2,7 +2,8 @@
 //
 //	lightning-mcp-server serve   [flags]   MCP server for the ops agent (read-only)
 //	lightning-mcp-server collect [flags]   collector daemon / one-shot jobs
-//	lightning-mcp-server execute <cmd>     executor (run | list | approve | reject)
+//	lightning-mcp-server execute <cmd>     executor (run | list | approve | reject | quotes | ab-assign | ab-sync)
+//	lightning-mcp-server notify  <cmd>     notifications (watch | test)
 //
 // Running the binary with no subcommand keeps the upstream behaviour
 // (LNC-only MCP server).
@@ -26,10 +27,14 @@ import (
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/internal/config"
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/internal/logging"
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/internal/services"
+	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/lndgclient"
+	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/loopclient"
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/nodegrpc"
+	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/notify"
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops"
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops/mcptools"
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -50,6 +55,8 @@ func runSubcommand() (bool, int) {
 		return true, exitCode(runCollect(os.Args[2:]))
 	case "execute":
 		return true, exitCode(runExecute(os.Args[2:]))
+	case "notify":
+		return true, exitCode(runNotify(os.Args[2:]))
 	}
 	return false, 0
 }
@@ -219,7 +226,8 @@ func runCollect(argv []string) error {
 	defer conn.Close()
 	c := &collector.Collector{
 		LN: lnrpc.NewLightningClient(conn), Wallet: walletrpc.NewWalletKitClient(conn),
-		Store: store, Queue: &ops.Queue{StateDir: *stateDir},
+		Router: routerrpc.NewRouterClient(conn),
+		Store:  store, Queue: &ops.Queue{StateDir: *stateDir},
 		Limits: g.Limits, Health: g.Health, DeriveHour: *deriveHour,
 		MaintenanceFile: *maint, AlertCmd: *alertCmd, Logf: logf,
 	}
@@ -245,18 +253,88 @@ func runCollect(argv []string) error {
 
 // -------------------------------------------------------------- execute
 
+type execFlags struct {
+	dbPath, queueDir, approvals, haltFile, guardrails, stateDir string
+	loopURL, loopCert, loopMac                                  string
+	forceDry                                                    bool
+	lnd                                                         lndFlags
+}
+
+func (f *execFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&f.dbPath, "ops-db", "/opt/lnops/data/ops.db", "ops.db path (ledger is written)")
+	fs.StringVar(&f.queueDir, "queue-dir", "/opt/lnops/agent/proposals", "proposal queue directory")
+	fs.StringVar(&f.approvals, "approvals-dir", "/opt/lnops/approvals", "approvals directory")
+	fs.StringVar(&f.haltFile, "halt-file", "/opt/lnops/control/HALT", "HALT file path")
+	fs.StringVar(&f.guardrails, "guardrails", "/opt/lnops/config/guardrails.yaml", "guardrails.yaml")
+	fs.StringVar(&f.stateDir, "state-dir", "/opt/lnops/agent/state", "state directory (notifications go to <state>/flags)")
+	fs.StringVar(&f.loopURL, "loop-url", "https://localhost:8081", "loopd REST URL")
+	fs.StringVar(&f.loopCert, "loop-tlscert", "", "loopd tls.cert (enables Loop)")
+	fs.StringVar(&f.loopMac, "loop-macaroon", "", "loopd loop.macaroon (enables Loop)")
+	fs.BoolVar(&f.forceDry, "dry-run", false, "force dry-run regardless of guardrails.yaml")
+	f.lnd.register(fs)
+}
+
+// build creates the executor; withNode dials lnd.
+func (f *execFlags) build(withNode bool) (*executor.Executor, func(), error) {
+	g, err := executor.LoadGuardrails(f.guardrails)
+	if err != nil {
+		return nil, nil, err
+	}
+	if f.forceDry {
+		g.DryRun = true
+	}
+	store, err := ops.Open(f.dbPath, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	closers := []func(){func() { store.Close() }}
+	cleanup := func() {
+		for i := len(closers) - 1; i >= 0; i-- {
+			closers[i]()
+		}
+	}
+	e := &executor.Executor{
+		G: g, Store: store, Queue: &ops.Queue{ProposalDir: f.queueDir},
+		Flags:        &ops.Queue{StateDir: f.stateDir},
+		ApprovalsDir: f.approvals, HaltFile: f.haltFile, Logf: stderrLogger("execute: "),
+	}
+	if len(g.RebalanceCmd) > 0 {
+		e.Rebalancer = &executor.CmdRebalancer{Args: g.RebalanceCmd}
+	}
+	if f.loopCert != "" && f.loopMac != "" {
+		lc, err := loopclient.New(f.loopURL, f.loopCert, f.loopMac)
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		e.Loop = &executor.Loop{C: lc, L: g.Limits}
+	}
+	if withNode {
+		conn, err := nodegrpc.Dial(f.lnd.cfg())
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		closers = append(closers, func() { conn.Close() })
+		n := &executor.LndNode{LN: lnrpc.NewLightningClient(conn)}
+		e.Node, e.Channels = n, n
+	}
+	return e, cleanup, nil
+}
+
+func (f *execFlags) loopClient() (*loopclient.Client, error) {
+	if f.loopCert == "" || f.loopMac == "" {
+		return nil, fmt.Errorf("--loop-tlscert and --loop-macaroon are required")
+	}
+	return loopclient.New(f.loopURL, f.loopCert, f.loopMac)
+}
+
 func runExecute(argv []string) error {
 	fs := flag.NewFlagSet("execute", flag.ContinueOnError)
-	dbPath := fs.String("ops-db", "/opt/lnops/data/ops.db", "ops.db path (ledger is written)")
-	queueDir := fs.String("queue-dir", "/opt/lnops/agent/proposals", "proposal queue directory")
-	approvals := fs.String("approvals-dir", "/opt/lnops/approvals", "approvals directory")
-	haltFile := fs.String("halt-file", "/opt/lnops/control/HALT", "HALT file path")
-	guardrails := fs.String("guardrails", "/opt/lnops/config/guardrails.yaml", "guardrails.yaml")
-	forceDry := fs.Bool("dry-run", false, "force dry-run regardless of guardrails.yaml")
-	var lf lndFlags
-	lf.register(fs)
+	var f execFlags
+	f.register(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: execute [flags] run | list | approve <id> | reject <id> <reason...>")
+		fmt.Fprintln(os.Stderr, "usage: execute [flags] run | list | approve <id> | reject <id> <reason...> | quotes | ab-assign | ab-sync")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(argv); err != nil {
@@ -267,35 +345,14 @@ func runExecute(argv []string) error {
 		fs.Usage()
 		return fmt.Errorf("missing command")
 	}
-
-	g, err := executor.LoadGuardrails(*guardrails)
-	if err != nil {
-		return err
-	}
-	if *forceDry {
-		g.DryRun = true
-	}
-	store, err := ops.Open(*dbPath, false)
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-
-	e := &executor.Executor{
-		G: g, Store: store, Queue: &ops.Queue{ProposalDir: *queueDir},
-		ApprovalsDir: *approvals, HaltFile: *haltFile, Logf: stderrLogger("execute: "),
-	}
 	needNode := rest[0] == "run" || rest[0] == "approve"
-	if needNode {
-		conn, err := nodegrpc.Dial(lf.cfg())
-		if err != nil {
-			return err
-		}
-		defer conn.Close()
-		e.Node = &executor.LndNode{LN: lnrpc.NewLightningClient(conn)}
+	e, cleanup, err := f.build(needNode)
+	if err != nil {
+		return err
 	}
+	defer cleanup()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	out := json.NewEncoder(os.Stdout)
 	out.SetIndent("", "  ")
@@ -326,6 +383,127 @@ func runExecute(argv []string) error {
 			return fmt.Errorf("usage: execute reject <id> <reason...>")
 		}
 		return e.Reject(rest[1], strings.Join(rest[2:], " "))
+	case "quotes":
+		lc, err := f.loopClient()
+		if err != nil {
+			return err
+		}
+		return executor.CollectLoopData(ctx, lc, e.Store, e.G.Limits, time.Now())
+	case "ab-assign":
+		as, err := executor.AssignAB(e.Store, time.Now())
+		if err != nil {
+			return err
+		}
+		return out.Encode(as)
+	case "ab-sync":
+		c, err := lndgclient.FromEnv()
+		if err != nil {
+			return err
+		}
+		n, err := executor.SyncAB(ctx, e.Store, c, time.Now())
+		if err != nil {
+			return err
+		}
+		return out.Encode(map[string]int{"channels_synced": n})
+	}
+	return fmt.Errorf("unknown command %q", rest[0])
+}
+
+// --------------------------------------------------------------- notify
+
+// commander adapts the executor to notify.Commander. Approvals need lnd, so
+// the connection is opened per command.
+type commander struct{ f *execFlags }
+
+func (c commander) List() (string, error) {
+	e, cleanup, err := c.f.build(false)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	ps, err := e.ListPending()
+	if err != nil {
+		return "", err
+	}
+	if len(ps) == 0 {
+		return "no pending approvals", nil
+	}
+	var b strings.Builder
+	for _, p := range ps {
+		act, _ := json.Marshal(p.Action)
+		fmt.Fprintf(&b, "%s %s %s\n  %s\n", p.ID, p.Type, act, p.Rationale)
+	}
+	return b.String(), nil
+}
+
+func (c commander) Approve(ctx context.Context, id string) (string, error) {
+	e, cleanup, err := c.f.build(true)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	return e.Approve(ctx, id)
+}
+
+func (c commander) Reject(id, reason string) error {
+	e, cleanup, err := c.f.build(false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	return e.Reject(id, reason)
+}
+
+func (c commander) Halt(reason string) error {
+	e, cleanup, err := c.f.build(false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	return e.Halt(reason)
+}
+
+func (c commander) Status() string {
+	e, cleanup, err := c.f.build(false)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	defer cleanup()
+	b, _ := e.Store.Budget(e.G.Limits.FixedMarginSat)
+	ps, _ := e.ListPending()
+	return fmt.Sprintf("halt=%v dry_run=%v pending_approvals=%d\nbudget: %d/%d sat used (30d), net 90d %d sat",
+		e.Halted(), e.G.DryRun, len(ps), b.Spent30dSat, b.MonthBudgetSat, b.Net90dSat)
+}
+
+func runNotify(argv []string) error {
+	fs := flag.NewFlagSet("notify", flag.ContinueOnError)
+	cfgPath := fs.String("config", "/opt/lnops/executor/notify.yaml", "notify.yaml (secrets; 0400)")
+	sent := fs.String("sent-file", "/opt/lnops/executor/notify-sent.json", "delivery bookkeeping")
+	var f execFlags
+	f.register(fs)
+	if err := fs.Parse(argv); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) == 0 {
+		return fmt.Errorf("usage: notify [flags] watch | test")
+	}
+	cfg, err := notify.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	n := notify.New(cfg)
+	switch rest[0] {
+	case "test":
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		return n.Send(ctx, notify.Message{Severity: "critical", Subject: "test", Body: "lnops notification test"})
+	case "watch":
+		ctx, cancel := signalContext()
+		defer cancel()
+		w := &notify.Watcher{N: n, StateDir: f.stateDir, SentFile: *sent,
+			Cmd: commander{f: &f}, Logf: stderrLogger("notify: ")}
+		return w.Run(ctx)
 	}
 	return fmt.Errorf("unknown command %q", rest[0])
 }

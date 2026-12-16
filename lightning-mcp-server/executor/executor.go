@@ -11,10 +11,27 @@ import (
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops"
 )
 
-// Node is what the executor needs from lnd.
+// Node is what the executor needs from lnd for policy changes.
 type Node interface {
 	CurrentPolicy(ctx context.Context, chanID string) (CurrentPolicy, error)
 	ApplyPolicy(ctx context.Context, cur CurrentPolicy, p ops.Proposal) error
+}
+
+// ChannelOps opens and cooperatively closes channels (approval only).
+type ChannelOps interface {
+	OpenChannel(ctx context.Context, pubkey string, amountSat, satPerVB int64) (txid string, feeSat int64, err error)
+	CloseChannel(ctx context.Context, channelPoint string, satPerVB int64) (txid string, err error)
+}
+
+// Rebalancer runs a circular rebalance.
+type Rebalancer interface {
+	Rebalance(ctx context.Context, fromChan, toChan string, amountSat, maxFeePPM int64) (string, error)
+}
+
+// LoopOps runs Loop swaps (see loop.go).
+type LoopOps interface {
+	LoopOut(ctx context.Context, chanID string, amountSat, maxCostSat int64, label string) (swapID string, expectedCost int64, err error)
+	LoopIn(ctx context.Context, chanID, lastHop string, amountSat, maxCostSat int64, label string) (swapID string, expectedCost int64, err error)
 }
 
 // Executor processes the proposal queue.
@@ -25,8 +42,14 @@ type Executor struct {
 	ApprovalsDir string
 	HaltFile     string
 	Node         Node
-	Now          func() time.Time
-	Logf         func(format string, a ...any)
+	Channels     ChannelOps // optional
+	Rebalancer   Rebalancer // optional
+	Loop         LoopOps    // optional
+	// Flags, when set, receives notifications for the human (written into
+	// <state>/flags, picked up by `notify watch`).
+	Flags *ops.Queue
+	Now   func() time.Time
+	Logf  func(format string, a ...any)
 }
 
 // Report summarises one run.
@@ -51,6 +74,16 @@ func (e *Executor) logf(format string, a ...any) {
 	}
 }
 
+func (e *Executor) notify(severity, subject, details string) {
+	if e.Flags == nil {
+		return
+	}
+	if _, err := e.Flags.SaveFlag(ops.Flag{TS: e.now().UTC(), Subject: subject, Details: details,
+		Severity: severity, Source: "executor"}); err != nil {
+		e.logf("notify failed: %v", err)
+	}
+}
+
 // Halted reports whether the HALT file exists.
 func (e *Executor) Halted() bool {
 	if e.HaltFile == "" {
@@ -69,18 +102,19 @@ func (e *Executor) Halt(reason string) error {
 		return err
 	}
 	msg := fmt.Sprintf("%s executor: %s\n", e.now().UTC().Format(time.RFC3339), reason)
+	e.notify("critical", "HALT set by executor", reason)
 	return os.WriteFile(e.HaltFile, []byte(msg), 0o640)
 }
 
-func (e *Executor) ledger(p ops.Proposal, verdict, reason, detail string) {
+func (e *Executor) ledger(p ops.Proposal, verdict, reason, detail string, amount, cost int64) {
 	err := e.Store.InsertLedger(ops.LedgerEntry{
-		TS: e.now().Unix(), ProposalID: p.ID, Type: p.Type, ChanID: p.Target.ChanID,
-		Verdict: verdict, Reason: reason, Detail: detail,
-	}, 0)
+		TS: e.now().Unix(), ProposalID: p.ID, Type: p.Type, ChanID: ChanOf(p),
+		Verdict: verdict, Reason: reason, CostSat: cost, Detail: detail,
+	}, amount)
 	if err != nil {
 		e.logf("ledger write failed for %s: %v", p.ID, err)
 	}
-	e.logf("%s %s %s chan=%s: %s", verdict, p.ID, p.Type, p.Target.ChanID, reason)
+	e.logf("%s %s %s chan=%s: %s", verdict, p.ID, p.Type, ChanOf(p), reason)
 }
 
 func (e *Executor) moveDone(p ops.Proposal) {
@@ -92,17 +126,61 @@ func (e *Executor) moveDone(p ops.Proposal) {
 	}
 }
 
-func (e *Executor) lastChange(chanID string) time.Time {
-	ts, ok := e.Store.LastPolicyChange(chanID, e.G.DryRun)
-	if !ok {
-		return time.Time{}
-	}
-	return time.Unix(ts, 0)
-}
-
 func describe(p ops.Proposal) string {
 	b, _ := json.Marshal(p.Action)
 	return string(b)
+}
+
+// context builds the EvalContext for a proposal from lnd and ops.db.
+func (e *Executor) context(ctx context.Context, p ops.Proposal) (EvalContext, error) {
+	ec := EvalContext{Now: e.now()}
+	if p.Decision == ops.DecisionSkip {
+		return ec, nil
+	}
+	chanID := ChanOf(p)
+	var err error
+	if ec.Budget, err = e.Store.Budget(e.G.Limits.FixedMarginSat); err != nil {
+		return ec, err
+	}
+	ec.LoopTerms = e.Store.GetLoopTerms()
+	if ab, err := e.Store.ABGroups(); err == nil {
+		ec.ABGroup = ab[chanID].Group
+		if p.Type == ops.ActionRebalance {
+			ec.FromABGroup = ab[strAct(p, "from_chan")].Group
+		}
+	}
+	if _, health, err := e.Store.LatestHealth(); err == nil {
+		if h, ok := health[chanID]; ok {
+			ec.Health, ec.Important = h.Result.Label, h.Metrics.Important
+		}
+	}
+	needCur := IsPolicyAction(p.Type) || p.Type == ops.ActionExperimentStart || p.Type == ops.ActionCloseChannel
+	if needCur {
+		if ec.Cur, err = e.Node.CurrentPolicy(ctx, chanID); err != nil {
+			return ec, fmt.Errorf("read policy of %s: %w", chanID, err)
+		}
+		if ts, ok := e.Store.LastPolicyChange(chanID, e.G.DryRun); ok {
+			ec.LastChange = time.Unix(ts, 0)
+		}
+	}
+	if p.Type == ops.ActionRebalance {
+		if ec.Target, err = e.Node.CurrentPolicy(ctx, strAct(p, "to_chan")); err != nil {
+			return ec, fmt.Errorf("read policy of to_chan: %w", err)
+		}
+	}
+	if p.Type == ops.ActionExperimentStart || p.Type == ops.ActionExperimentStop {
+		if x, ok := e.Store.ExperimentByID(strAct(p, "exp_id")); ok {
+			ec.Experiment = &x
+		}
+		running, _ := e.Store.Experiments("running")
+		ec.RunningExperiments = len(running)
+		for _, r := range running {
+			if r.ChanID == chanID {
+				ec.ChanHasExperiment = true
+			}
+		}
+	}
+	return ec, nil
 }
 
 // RunOnce processes every queued proposal once.
@@ -140,54 +218,244 @@ func (e *Executor) RunOnce(ctx context.Context) (Report, error) {
 }
 
 func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int) string {
-	now := e.now()
-	var cur CurrentPolicy
-	if p.Decision != ops.DecisionSkip && IsPolicyAction(p.Type) {
-		c, err := e.Node.CurrentPolicy(ctx, p.Target.ChanID)
-		if err != nil {
-			e.ledger(p, "error", "could not read current policy", err.Error())
-			*execErrors++
-			return "error"
-		}
-		cur = c
+	ec, err := e.context(ctx, p)
+	if err != nil {
+		e.ledger(p, "error", "could not evaluate", err.Error(), 0, 0)
+		*execErrors++
+		return "error"
 	}
-	d := e.G.Evaluate(p, cur, e.lastChange(p.Target.ChanID), now)
+	d := e.G.EvaluateCtx(p, ec)
 	switch d.Verdict {
 	case VerdictSkip:
-		e.ledger(p, "skipped", p.Rationale, "")
+		e.ledger(p, "skipped", p.Rationale, "", 0, 0)
 		return "skipped"
 	case VerdictReject:
-		e.ledger(p, "rejected", d.Reason, describe(p))
+		e.ledger(p, "rejected", d.Reason, describe(p), 0, 0)
 		return "rejected"
 	case VerdictApproval:
 		path := filepath.Join(e.ApprovalsDir, "pending", p.ID+".json")
 		if err := ops.WriteJSON(path, p, 0o640); err != nil {
-			e.ledger(p, "error", "could not queue for approval", err.Error())
+			e.ledger(p, "error", "could not queue for approval", err.Error(), 0, 0)
 			return "error"
 		}
-		e.ledger(p, "pending_approval", d.Reason, describe(p))
+		e.ledger(p, "pending_approval", d.Reason, describe(p), 0, 0)
+		e.notify("warning", "Approval needed: "+p.Type+" "+p.ID,
+			fmt.Sprintf("%s\naction: %s\nrationale: %s\nexpected: %s\n\nApprove: execute approve %s\nReject: execute reject %s <reason>",
+				p.Type, describe(p), p.Rationale, p.ExpectedEffect, p.ID, p.ID))
 		return "pending_approval"
 	}
-	return e.apply(ctx, p, cur, execErrors)
+	return e.apply(ctx, p, ec, execErrors)
 }
 
-func (e *Executor) apply(ctx context.Context, p ops.Proposal, cur CurrentPolicy, execErrors *int) string {
-	before := fmt.Sprintf("before fee=%d inbound=%d max_htlc_msat=%d", cur.FeePPM, cur.InboundFeePPM, cur.MaxHTLCMsat)
+// apply executes an approved-or-automatic proposal (or records a dry run).
+func (e *Executor) apply(ctx context.Context, p ops.Proposal, ec EvalContext, execErrors *int) string {
 	if e.G.DryRun {
-		e.ledger(p, "dry_run", "within guardrails (dry-run, not applied)", before+" → "+describe(p))
+		e.ledger(p, "dry_run", "within guardrails (dry-run, not applied)", e.before(ec)+" → "+describe(p), 0, 0)
 		return "dry_run"
 	}
-	if err := e.Node.ApplyPolicy(ctx, cur, p); err != nil {
+	fail := func(reason string, err error) string {
 		*execErrors++
-		e.ledger(p, "error", "lnd rejected the update", err.Error())
+		e.ledger(p, "error", reason, err.Error(), 0, 0)
+		e.notify("warning", "Execution failed: "+p.Type+" "+p.ID, reason+": "+err.Error())
 		return "error"
 	}
-	e.ledger(p, "executed", "within guardrails", before+" → "+describe(p))
+	label := "lnops:" + p.ID
+	switch p.Type {
+	case ops.ActionFeeUpdate, ops.ActionInboundFeeUpdate, ops.ActionMaxHTLCUpdate:
+		if err := e.Node.ApplyPolicy(ctx, ec.Cur, p); err != nil {
+			return fail("lnd rejected the update", err)
+		}
+		e.ledger(p, "executed", "within guardrails", e.before(ec)+" → "+describe(p), 0, 0)
+
+	case ops.ActionRebalance:
+		if e.Rebalancer == nil {
+			return fail("no rebalancer configured", fmt.Errorf("set rebalance_cmd in guardrails.yaml"))
+		}
+		amt, _, _ := num(p.Action, "amount_sat")
+		ppm, _, _ := num(p.Action, "max_fee_ppm")
+		out, err := e.Rebalancer.Rebalance(ctx, strAct(p, "from_chan"), strAct(p, "to_chan"), amt, ppm)
+		if err != nil {
+			return fail("rebalance failed", fmt.Errorf("%v: %s", err, tail(out)))
+		}
+		// The actual fee is reconciled from lnd payments by the collector.
+		e.ledger(p, "executed", "rebalance command succeeded", tail(out), amt, 0)
+		e.notify("info", "Rebalance executed: "+p.ID, describe(p))
+
+	case ops.ActionLoopOut, ops.ActionLoopIn:
+		if e.Loop == nil {
+			return fail("no loop client configured", fmt.Errorf("pass --loop-tlscert and --loop-macaroon"))
+		}
+		amt, _, _ := num(p.Action, "amount_sat")
+		maxCost, _, _ := num(p.Action, "max_cost_sat")
+		maxCost = min64(maxCost, ec.Budget.RemainingSat)
+		var id string
+		var exp int64
+		var err error
+		if p.Type == ops.ActionLoopOut {
+			id, exp, err = e.Loop.LoopOut(ctx, strAct(p, "chan_id"), amt, maxCost, label)
+		} else {
+			id, exp, err = e.Loop.LoopIn(ctx, strAct(p, "chan_id"), strAct(p, "last_hop"), amt, maxCost, label)
+		}
+		if err != nil {
+			return fail("loop swap not started", err)
+		}
+		_ = e.Store.UpsertLiquidityCost(ops.LiquidityCost{Ref: "loop:" + id, TS: e.now().Unix(), Kind: p.Type,
+			ChanID: strAct(p, "chan_id"), AmountSat: amt, CostSat: exp, Estimated: true, Detail: "quote at start"})
+		e.ledger(p, "executed", "swap started", "swap_id="+id, amt, exp)
+		e.notify("info", "Loop swap started: "+p.ID, fmt.Sprintf("%s %d sat, expected cost %d sat, swap %s", p.Type, amt, exp, id))
+
+	case ops.ActionOpenChannel:
+		if e.Channels == nil {
+			return fail("channel operations not configured", fmt.Errorf("no channel client"))
+		}
+		amt, _, _ := num(p.Action, "amount_sat")
+		satvb, _, _ := num(p.Action, "sat_per_vbyte")
+		txid, fee, err := e.Channels.OpenChannel(ctx, strAct(p, "peer_pubkey"), amt, satvb)
+		if err != nil {
+			return fail("open failed", err)
+		}
+		est := fee <= 0
+		if est {
+			fee = satvb * openTxVBytes
+		}
+		_ = e.Store.UpsertLiquidityCost(ops.LiquidityCost{Ref: "open:" + txid, TS: e.now().Unix(), Kind: "open",
+			AmountSat: amt, CostSat: fee, Estimated: est, Detail: strAct(p, "peer_pubkey")})
+		e.ledger(p, "executed", "channel funding published", "txid="+txid, amt, fee)
+		e.notify("info", "Channel opened: "+p.ID, fmt.Sprintf("%d sat to %s, txid %s", amt, strAct(p, "peer_pubkey"), txid))
+
+	case ops.ActionCloseChannel:
+		if e.Channels == nil {
+			return fail("channel operations not configured", fmt.Errorf("no channel client"))
+		}
+		satvb, _, _ := num(p.Action, "sat_per_vbyte")
+		txid, err := e.Channels.CloseChannel(ctx, ec.Cur.ChannelPoint, satvb)
+		if err != nil {
+			return fail("close failed", err)
+		}
+		_ = e.Store.UpsertLiquidityCost(ops.LiquidityCost{Ref: "close:" + txid, TS: e.now().Unix(), Kind: "close",
+			ChanID: strAct(p, "chan_id"), CostSat: satvb * closeTxVBytes, Estimated: true, Detail: "estimate"})
+		e.ledger(p, "executed", "cooperative close published", "txid="+txid, 0, satvb*closeTxVBytes)
+		e.notify("info", "Channel closed: "+p.ID, fmt.Sprintf("chan %s, txid %s", strAct(p, "chan_id"), txid))
+
+	case ops.ActionExperimentStart:
+		return e.startExperiment(ctx, p, ec, fail)
+	case ops.ActionExperimentStop:
+		return e.stopExperiment(ctx, p, ec, fail)
+	default:
+		return fail("no executor", fmt.Errorf("type %s", p.Type))
+	}
 	return "executed"
 }
 
-// Approve executes (or records) a proposal waiting for approval. Only the
-// human runs this, as the executor user, from a terminal.
+func (e *Executor) before(ec EvalContext) string {
+	if !ec.Cur.Known {
+		return "before -"
+	}
+	return fmt.Sprintf("before fee=%d inbound=%d max_htlc_msat=%d", ec.Cur.FeePPM, ec.Cur.InboundFeePPM, ec.Cur.MaxHTLCMsat)
+}
+
+func tail(s string) string {
+	if len(s) > 600 {
+		return "..." + s[len(s)-600:]
+	}
+	return s
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// Baseline is the policy saved when an experiment starts.
+type Baseline struct {
+	FeePPM        int64 `json:"fee_ppm"`
+	BaseFeeMsat   int64 `json:"base_fee_msat"`
+	InboundFeePPM int64 `json:"inbound_fee_ppm"`
+	MaxHTLCMsat   int64 `json:"max_htlc_msat"`
+}
+
+func (e *Executor) startExperiment(ctx context.Context, p ops.Proposal, ec EvalContext,
+	fail func(string, error) string) string {
+
+	q, err := ExperimentPolicyProposal(p)
+	if err != nil {
+		return fail("bad experiment", err)
+	}
+	if err := e.Node.ApplyPolicy(ctx, ec.Cur, q); err != nil {
+		return fail("could not apply the intervention", err)
+	}
+	base, _ := json.Marshal(Baseline{FeePPM: ec.Cur.FeePPM, BaseFeeMsat: ec.Cur.BaseFeeMsat,
+		InboundFeePPM: ec.Cur.InboundFeePPM, MaxHTLCMsat: ec.Cur.MaxHTLCMsat})
+	days, _, _ := num(p.Action, "days")
+	value, _, _ := num(p.Action, "value")
+	id := strAct(p, "exp_id")
+	kb := strAct(p, "kb_path")
+	if kb == "" {
+		kb = "experiments/" + id + ".md"
+	}
+	purpose := strAct(p, "purpose")
+	if purpose == "" {
+		purpose = "normal"
+	}
+	now := e.now()
+	x := ops.Experiment{ID: id, Status: "running", Purpose: purpose, ChanID: strAct(p, "chan_id"),
+		Title: strAct(p, "title"), StartDate: now.Format("2006-01-02"),
+		EndDate: now.AddDate(0, 0, int(days)).Format("2006-01-02"), KBPath: kb,
+		Variable: strAct(p, "variable"), Value: value, Baseline: string(base)}
+	if err := e.Store.InsertExperiment(x, now); err != nil {
+		return fail("intervention applied but experiment not recorded", err)
+	}
+	e.ledger(p, "executed", "experiment started", e.before(ec)+" → "+describe(q), 0, 0)
+	e.notify("info", "Experiment started: "+id, fmt.Sprintf("%s on %s: %s=%d until %s", x.Title, x.ChanID, x.Variable, value, x.EndDate))
+	return "executed"
+}
+
+func (e *Executor) stopExperiment(ctx context.Context, p ops.Proposal, ec EvalContext,
+	fail func(string, error) string) string {
+
+	x := ec.Experiment
+	revert := boolAct(p, "revert", x.StopConditionMet)
+	detail := "no revert"
+	if revert && x.Baseline != "" {
+		var b Baseline
+		if err := json.Unmarshal([]byte(x.Baseline), &b); err != nil {
+			return fail("baseline unreadable", err)
+		}
+		cur, err := e.Node.CurrentPolicy(ctx, x.ChanID)
+		if err != nil {
+			return fail("could not read policy to revert", err)
+		}
+		// Reverting to the pre-experiment policy is a safety action: it is
+		// exempt from step and interval limits but must stay within the
+		// absolute fee bounds.
+		l := e.G.Limits
+		if b.FeePPM < l.FeeMinPPM || b.FeePPM > l.FeeMaxPPM || b.InboundFeePPM > 0 || b.InboundFeePPM < l.InboundMinPPM {
+			return fail("baseline outside absolute bounds; revert by hand", fmt.Errorf("%+v", b))
+		}
+		rp := p
+		rp.Action = map[string]any{"fee_ppm": float64(b.FeePPM), "base_fee_msat": float64(b.BaseFeeMsat),
+			"inbound_fee_ppm": float64(b.InboundFeePPM), "max_htlc_msat": float64(b.MaxHTLCMsat)}
+		if err := e.Node.ApplyPolicy(ctx, cur, rp); err != nil {
+			return fail("revert failed", err)
+		}
+		detail = "reverted to " + x.Baseline
+	}
+	status := "stopped"
+	if c := strAct(p, "conclusion"); c != "" {
+		status = "concluded"
+	}
+	if err := e.Store.FinishExperiment(x.ID, status, strAct(p, "reason"), strAct(p, "conclusion")); err != nil {
+		return fail("experiment not updated", err)
+	}
+	e.ledger(p, "executed", "experiment "+status, detail, 0, 0)
+	e.notify("info", "Experiment "+status+": "+x.ID, strAct(p, "reason")+" ("+detail+")")
+	return "executed"
+}
+
+// Approve executes a proposal waiting for approval. Only the human runs this
+// (CLI as the executor user, or the Telegram command handler).
 func (e *Executor) Approve(ctx context.Context, id string) (string, error) {
 	src := filepath.Join(e.ApprovalsDir, "pending", id+".json")
 	var p ops.Proposal
@@ -197,23 +465,18 @@ func (e *Executor) Approve(ctx context.Context, id string) (string, error) {
 	if e.Halted() {
 		return "", fmt.Errorf("HALT is set; remove %s first", e.HaltFile)
 	}
-	result := "approved"
-	if IsPolicyAction(p.Type) {
-		cur, err := e.Node.CurrentPolicy(ctx, p.Target.ChanID)
-		if err != nil {
-			return "", err
-		}
-		g := e.G
-		g.ApprovalActions = nil
-		g.AutoActions = []string{p.Type}
-		if d := g.Evaluate(p, cur, time.Time{}, e.now()); d.Verdict != VerdictAuto {
-			return "", fmt.Errorf("approval refused by guardrails: %s", d.Reason)
-		}
-		var n int
-		result = e.apply(ctx, p, cur, &n)
-	} else {
-		e.ledger(p, "approved", "approved by human; execute manually (no automatic executor for "+p.Type+" yet)", describe(p))
+	ec, err := e.context(ctx, p)
+	if err != nil {
+		return "", err
 	}
+	g := e.G
+	g.ApprovalActions = nil
+	g.AutoActions = []string{p.Type}
+	if d := g.EvaluateCtx(p, ec); d.Verdict != VerdictAuto {
+		return "", fmt.Errorf("approval refused by guardrails (state changed since queued): %s", d.Reason)
+	}
+	var n int
+	result := e.apply(ctx, p, ec, &n)
 	dst := filepath.Join(e.ApprovalsDir, "done", id+".json")
 	_ = os.MkdirAll(filepath.Dir(dst), 0o750)
 	return result, os.Rename(src, dst)
@@ -226,7 +489,7 @@ func (e *Executor) Reject(id, reason string) error {
 	if err := ops.ReadJSON(src, &p); err != nil {
 		return fmt.Errorf("no pending approval %s: %w", id, err)
 	}
-	e.ledger(p, "human_rejected", reason, describe(p))
+	e.ledger(p, "human_rejected", reason, describe(p), 0, 0)
 	dst := filepath.Join(e.ApprovalsDir, "done", id+".json")
 	_ = os.MkdirAll(filepath.Dir(dst), 0o750)
 	return os.Rename(src, dst)

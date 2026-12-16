@@ -19,6 +19,31 @@ type Limits struct {
 	InboundStepPPM     int64 `json:"inbound_step_ppm" yaml:"inbound_step_ppm"`
 	MinChangeHours     int   `json:"min_change_interval_hours" yaml:"min_change_interval_hours"`
 	FixedMarginSat     int64 `json:"fixed_margin_sat" yaml:"fixed_margin_sat"`
+
+	// Circular rebalance (PROJECT.md §6.2): cost per rebalance <= target
+	// channel fee ppm x RebalanceFeeFactor, plus a 24 h spend cap.
+	RebalanceFeeFactor      float64 `json:"rebalance_fee_factor" yaml:"rebalance_fee_factor"`
+	RebalanceMinAmountSat   int64   `json:"rebalance_min_amount_sat" yaml:"rebalance_min_amount_sat"`
+	RebalanceMaxAmountSat   int64   `json:"rebalance_max_amount_sat" yaml:"rebalance_max_amount_sat"`
+	RebalanceDailyBudgetSat int64   `json:"rebalance_daily_budget_sat" yaml:"rebalance_daily_budget_sat"`
+
+	// Loop.
+	LoopMaxCostPPM       int64 `json:"loop_max_cost_ppm" yaml:"loop_max_cost_ppm"`
+	LoopMaxAmountSat     int64 `json:"loop_max_amount_sat" yaml:"loop_max_amount_sat"`
+	LoopMaxRoutingFeePPM int64 `json:"loop_max_routing_fee_ppm" yaml:"loop_max_routing_fee_ppm"`
+	LoopSweepConfTarget  int64 `json:"loop_sweep_conf_target" yaml:"loop_sweep_conf_target"`
+
+	// Channel open / close (always human-approved).
+	OpenMaxAmountSat   int64   `json:"open_max_amount_sat" yaml:"open_max_amount_sat"`
+	OpenMinAmountSat   int64   `json:"open_min_amount_sat" yaml:"open_min_amount_sat"`
+	OpenMaxSatPerVB    float64 `json:"open_max_sat_per_vb" yaml:"open_max_sat_per_vb"`
+	OpenMaxPaybackDays int64   `json:"open_max_payback_days" yaml:"open_max_payback_days"`
+	CloseIdleDays      int     `json:"close_idle_days" yaml:"close_idle_days"`
+	CloseMaxSatPerVB   float64 `json:"close_max_sat_per_vb" yaml:"close_max_sat_per_vb"`
+
+	// Experiments (PROJECT.md §7).
+	ExperimentsMaxConcurrent int `json:"experiments_max_concurrent" yaml:"experiments_max_concurrent"`
+	ExperimentMinDays        int `json:"experiment_min_days" yaml:"experiment_min_days"`
 }
 
 // DefaultLimits returns the initial values from PROJECT.md §6.2.
@@ -34,6 +59,26 @@ func DefaultLimits() Limits {
 		InboundStepPPM:     50,
 		MinChangeHours:     24,
 		FixedMarginSat:     0,
+
+		RebalanceFeeFactor:      0.8,
+		RebalanceMinAmountSat:   50_000,
+		RebalanceMaxAmountSat:   1_000_000,
+		RebalanceDailyBudgetSat: 2_000,
+
+		LoopMaxCostPPM:       5_000,
+		LoopMaxAmountSat:     2_000_000,
+		LoopMaxRoutingFeePPM: 1_000,
+		LoopSweepConfTarget:  100,
+
+		OpenMaxAmountSat:   2_000_000,
+		OpenMinAmountSat:   500_000,
+		OpenMaxSatPerVB:    10,
+		OpenMaxPaybackDays: 365,
+		CloseIdleDays:      90,
+		CloseMaxSatPerVB:   10,
+
+		ExperimentsMaxConcurrent: 2,
+		ExperimentMinDays:        14,
 	}
 }
 
@@ -115,6 +160,9 @@ func GenerateFeeCandidates(date string, metrics []ChannelMetrics,
 		h := health[m.ChanID]
 		if h.Label != HealthWatch && h.Label != HealthDanger {
 			continue
+		}
+		if m.ABGroup == "A" {
+			continue // control group: LNDg Auto-Fees owns this channel
 		}
 		if m.HoursSinceChange >= 0 && m.HoursSinceChange < float64(l.MinChangeHours) {
 			continue

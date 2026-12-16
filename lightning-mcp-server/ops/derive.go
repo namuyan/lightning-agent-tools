@@ -2,6 +2,7 @@ package ops
 
 import (
 	"database/sql"
+	"fmt"
 	"sort"
 	"strconv"
 	"time"
@@ -15,6 +16,8 @@ type DeriveResult struct {
 	NewCritical     []string       `json:"new_critical"`
 	CandidatesSaved int            `json:"candidates_saved"`
 	CandidatesKept  bool           `json:"candidates_kept"`
+	// ExperimentEvents lists stop conditions met / experiments ended.
+	ExperimentEvents []string `json:"experiment_events,omitempty"`
 }
 
 // ChanHeight extracts the funding block height from a short channel id.
@@ -65,16 +68,56 @@ func (s *Store) Derive(now time.Time, date string, t HealthThresholds, l Limits,
 		return res, err
 	}
 
+	res.ExperimentEvents = s.monitorExperiments(date, health)
+
 	if s.HasCandidates(date) && !force {
 		res.CandidatesKept = true
 		return res, nil
 	}
 	cands := GenerateFeeCandidates(date, metrics, health, l)
+	budget, err := s.Budget(l.FixedMarginSat)
+	if err != nil {
+		return res, err
+	}
+	lin := LiquidityInput{Date: date, Metrics: metrics, Health: health, Budget: budget, Limits: l,
+		LoopTerms: s.GetLoopTerms(), FeeRateSatVB: s.LatestFeeEstimate(144)}
+	lin.LoopOut, _ = s.LatestLoopQuotes("out")
+	lin.LoopIn, _ = s.LatestLoopQuotes("in")
+	lin.Graph, _ = s.LatestGraphNodes()
+	cands = append(cands, GenerateLiquidityCandidates(lin)...)
+	NumberCandidates(date, cands)
 	if err := s.ReplaceCandidates(date, cands); err != nil {
 		return res, err
 	}
 	res.CandidatesSaved = len(cands)
 	return res, nil
+}
+
+// monitorExperiments applies the experiment safety rules (PROJECT.md §7.5):
+// a running experiment whose channel falls to danger or critical gets its
+// stop condition set; one past its end date moves to "ended".
+func (s *Store) monitorExperiments(date string, health map[string]HealthResult) []string {
+	var events []string
+	exps, err := s.Experiments("running")
+	if err != nil {
+		return events
+	}
+	for _, e := range exps {
+		if h, ok := health[e.ChanID]; ok && !e.StopConditionMet &&
+			(h.Label == HealthDanger || h.Label == HealthCritical) {
+			reason := fmt.Sprintf("channel health fell to %s", h.Label)
+			if s.MarkExperimentStop(e.ID, reason) == nil {
+				events = append(events, e.ID+": stop condition met ("+reason+")")
+			}
+			continue
+		}
+		if e.EndDate != "" && e.EndDate < date {
+			if s.MarkExperimentEnded(e.ID) == nil {
+				events = append(events, e.ID+": ended, waiting for conclusion")
+			}
+		}
+	}
+	return events
 }
 
 type flow struct{ out, in, fee int64 }
@@ -120,6 +163,9 @@ func (s *Store) ComputeMetrics(now time.Time, chans []ChannelState) ([]ChannelMe
 	var latestSnap int64
 	_ = s.DB.QueryRow(`SELECT MAX(ts) FROM channel_snapshots`).Scan(&latestSnap)
 
+	ab, _ := s.ABGroups()
+	failed, _ := s.FailedByChan("INSUFFICIENT_BALANCE", now.Add(-30*24*time.Hour).Unix())
+
 	running := map[string]bool{}
 	if exps, err := s.Experiments("running"); err == nil {
 		for _, e := range exps {
@@ -153,6 +199,8 @@ func (s *Store) ComputeMetrics(now time.Time, chans []ChannelState) ([]ChannelMe
 			LocalSat: c.LocalSat, RemoteSat: c.RemoteSat, Active: c.Active,
 			AgeDays: -1, Important: important[c.ChanID], InExperiment: running[c.ChanID],
 			PeerUptime7dPct: -1, MinHTLCExpiryDelta: -1, HoursSinceChange: -1,
+			ABGroup:               ab[c.ChanID].Group,
+			FailedInsufficient30d: int(failed[c.ChanID][0]), FailedInsufficientSat30d: failed[c.ChanID][1],
 		}
 		if h := ChanHeight(c.ChanID); h > 0 && height > h {
 			m.AgeDays = int((height - h) * 10 / 1440)

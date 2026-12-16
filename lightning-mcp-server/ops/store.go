@@ -52,23 +52,67 @@ func Open(path string, readOnly bool) (*Store, error) {
 // Close closes the database.
 func (s *Store) Close() error { return s.DB.Close() }
 
-// Migrate creates tables and views.
+// Migrate creates tables, applies column additions and recreates views.
 func (s *Store) Migrate() error {
 	if s.ReadOnly {
 		return fmt.Errorf("cannot migrate a read-only store")
 	}
-	for _, stmt := range splitSQL(schemaSQL) {
+	for _, stmt := range splitSQL(tablesSQL) {
 		if _, err := s.DB.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w\n%s", err, stmt)
+		}
+	}
+	cols, err := s.columns("experiments")
+	if err != nil {
+		return err
+	}
+	for _, c := range experimentColumnsV2 {
+		if !cols[c.name] {
+			if _, err := s.DB.Exec(`ALTER TABLE experiments ADD COLUMN ` + c.name + ` ` + c.ddl); err != nil {
+				return fmt.Errorf("migrate experiments.%s: %w", c.name, err)
+			}
+		}
+	}
+	for _, v := range viewNames {
+		if _, err := s.DB.Exec(`DROP VIEW IF EXISTS ` + v); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range splitSQL(viewsSQL) {
+		if _, err := s.DB.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate view: %w\n%s", err, stmt)
 		}
 	}
 	return s.SetMeta("schema_version", fmt.Sprint(SchemaVersion))
 }
 
+func (s *Store) columns(table string) (map[string]bool, error) {
+	rows, err := s.DB.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out[n] = true
+	}
+	return out, rows.Err()
+}
+
 func splitSQL(src string) []string {
 	var out []string
 	for _, part := range strings.Split(src, ";\n") {
-		if p := strings.TrimSpace(part); p != "" {
+		var lines []string
+		for _, l := range strings.Split(part, "\n") {
+			if !strings.HasPrefix(strings.TrimSpace(l), "--") {
+				lines = append(lines, l)
+			}
+		}
+		if p := strings.TrimSpace(strings.Join(lines, "\n")); p != "" {
 			out = append(out, p)
 		}
 	}
@@ -351,19 +395,21 @@ func (s *Store) LastPolicyChange(chanID string, includeDryRun bool) (int64, bool
 }
 
 // BudgetTotals returns income/cost totals for the budget.
-func (s *Store) BudgetTotals() (inc30, cost30, inc90, cost90 int64, err error) {
-	err = s.DB.QueryRow(`SELECT income_30d_sat, cost_30d_sat, income_90d_sat, cost_90d_sat FROM v_budget_status`).
-		Scan(&inc30, &cost30, &inc90, &cost90)
+func (s *Store) BudgetTotals() (inc30, cost30, inc90, cost90, reb24 int64, err error) {
+	err = s.DB.QueryRow(`SELECT income_30d_sat, cost_30d_sat, income_90d_sat, cost_90d_sat, rebalance_24h_sat FROM v_budget_status`).
+		Scan(&inc30, &cost30, &inc90, &cost90, &reb24)
 	return
 }
 
 // Budget computes the liquidity budget.
 func (s *Store) Budget(margin int64) (Budget, error) {
-	i30, c30, i90, c90, err := s.BudgetTotals()
+	i30, c30, i90, c90, r24, err := s.BudgetTotals()
 	if err != nil {
 		return Budget{}, err
 	}
-	return ComputeBudget(i30, c30, i90, c90, margin), nil
+	b := ComputeBudget(i30, c30, i90, c90, margin)
+	b.Rebalance24hSat = r24
+	return b, nil
 }
 
 // NodeStatus summarises node availability.
@@ -407,7 +453,7 @@ func (s *Store) NodeStatus(now time.Time) (NodeStatus, error) {
 // Experiment is one experiment row.
 type Experiment struct {
 	ID               string `json:"id"`
-	Status           string `json:"status"`
+	Status           string `json:"status"` // planned | running | ended | stopped | concluded
 	Purpose          string `json:"purpose"`
 	ChanID           string `json:"chan_id"`
 	Title            string `json:"title"`
@@ -415,11 +461,28 @@ type Experiment struct {
 	EndDate          string `json:"end_date"`
 	KBPath           string `json:"kb_path"`
 	StopConditionMet bool   `json:"stop_condition_met"`
+	Variable         string `json:"variable"`
+	Value            int64  `json:"value"`
+	Baseline         string `json:"baseline,omitempty"`
+	StopReason       string `json:"stop_reason,omitempty"`
+	Conclusion       string `json:"conclusion,omitempty"`
+}
+
+const expCols = `id, status, purpose, chan_id, title, start_date, end_date, kb_path, stop_condition_met,
+	variable, value, baseline, stop_reason, conclusion`
+
+func scanExperiment(sc interface{ Scan(...any) error }) (Experiment, error) {
+	var e Experiment
+	var stop int
+	err := sc.Scan(&e.ID, &e.Status, &e.Purpose, &e.ChanID, &e.Title, &e.StartDate, &e.EndDate,
+		&e.KBPath, &stop, &e.Variable, &e.Value, &e.Baseline, &e.StopReason, &e.Conclusion)
+	e.StopConditionMet = stop == 1
+	return e, err
 }
 
 // Experiments returns experiments with the given statuses (all if none).
 func (s *Store) Experiments(statuses ...string) ([]Experiment, error) {
-	q := `SELECT id, status, purpose, chan_id, title, start_date, end_date, kb_path, stop_condition_met FROM experiments`
+	q := `SELECT ` + expCols + ` FROM experiments`
 	var args []any
 	if len(statuses) > 0 {
 		q += ` WHERE status IN (` + strings.TrimSuffix(strings.Repeat("?,", len(statuses)), ",") + `)`
@@ -435,16 +498,19 @@ func (s *Store) Experiments(statuses ...string) ([]Experiment, error) {
 	defer rows.Close()
 	var out []Experiment
 	for rows.Next() {
-		var e Experiment
-		var stop int
-		if err := rows.Scan(&e.ID, &e.Status, &e.Purpose, &e.ChanID, &e.Title,
-			&e.StartDate, &e.EndDate, &e.KBPath, &stop); err != nil {
+		e, err := scanExperiment(rows)
+		if err != nil {
 			return nil, err
 		}
-		e.StopConditionMet = stop == 1
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// ExperimentByID returns one experiment.
+func (s *Store) ExperimentByID(id string) (Experiment, bool) {
+	e, err := scanExperiment(s.DB.QueryRow(`SELECT `+expCols+` FROM experiments WHERE id=?`, id))
+	return e, err == nil
 }
 
 // ClosedChannel is one closed_channels row.

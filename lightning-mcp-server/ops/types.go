@@ -85,6 +85,13 @@ type ChannelMetrics struct {
 	AgeDays      int    `json:"age_days"`
 	Important    bool   `json:"important"` // top 20% by 30d volume
 	InExperiment bool   `json:"in_experiment"`
+	// ABGroup is "A" (LNDg Auto-Fees control group: hands off), "B"
+	// (agent-managed) or "" (no A/B assignment).
+	ABGroup string `json:"ab_group,omitempty"`
+
+	// Failed HTLCs whose outgoing channel is this one, last 30 days.
+	FailedInsufficient30d    int   `json:"failed_insufficient_30d"`
+	FailedInsufficientSat30d int64 `json:"failed_insufficient_sat_30d"`
 
 	// Days since the last forward that left through (out) or entered via
 	// (in) this channel. -1 means "never seen".
@@ -211,6 +218,8 @@ type Budget struct {
 	Income90dSat   int64 `json:"income_90d_sat"`
 	Cost90dSat     int64 `json:"cost_90d_sat"`
 	Net90dSat      int64 `json:"net_90d_sat"`
+	// Rebalance24hSat is the rebalance spend in the last 24 h.
+	Rebalance24hSat int64 `json:"rebalance_24h_sat"`
 }
 
 // ComputeBudget derives the budget from income and cost totals.

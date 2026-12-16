@@ -1,0 +1,10 @@
+# Starts the agent's alert job when the collector writes a new alert file.
+[Unit]
+Description=Run lnops-agent@alert when a new alert appears
+
+[Path]
+PathChanged=/opt/lnops/agent/state/alerts
+Unit=lnops-agent@alert.service
+
+[Install]
+WantedBy=multi-user.target

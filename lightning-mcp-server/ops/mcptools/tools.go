@@ -359,11 +359,25 @@ func (s *Service) handleCandidates(ctx context.Context, req *mcp.CallToolRequest
 		return fail("could not read candidates: %v", err)
 	}
 	out := map[string]any{"date": date, "kind": kind, "candidates": cands}
-	if kind != "fee" {
-		out["note"] = "candidates of this kind are not computed yet in this phase; skip"
-	}
 	if cands == nil {
 		out["candidates"] = []ops.Candidate{}
+		switch kind {
+		case "loop":
+			out["note"] = "no loop candidates (needs loop quotes from the executor, an unbalanced channel and budget)"
+		case "rebalance":
+			out["note"] = "no rebalance candidates (needs a source channel, cost below the target's fee x 0.8, and budget)"
+		case "open":
+			out["note"] = "no open candidates (needs no danger/critical channels, budget, low on-chain fees and demand evidence)"
+		}
+	}
+	if kind != "fee" {
+		out["budget_remaining_sat"] = func() int64 {
+			b, err := s.cfg.Store.Budget(s.cfg.Limits.FixedMarginSat)
+			if err != nil {
+				return 0
+			}
+			return b.RemainingSat
+		}()
 	}
 	return okJSON(out)
 }

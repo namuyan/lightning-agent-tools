@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh Loop quotes every 6 hours (before the 02:00 derivation too)
+
+[Timer]
+OnCalendar=*-*-* 01:30,07:30,13:30,19:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

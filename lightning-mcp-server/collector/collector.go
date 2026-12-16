@@ -15,6 +15,7 @@ import (
 
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops"
 	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 )
 
@@ -22,6 +23,7 @@ import (
 type Collector struct {
 	LN     lnrpc.LightningClient
 	Wallet walletrpc.WalletKitClient // optional (fee estimates)
+	Router routerrpc.RouterClient    // optional (failed HTLC stream)
 	Store  *ops.Store
 	Queue  *ops.Queue
 
@@ -67,7 +69,7 @@ func (c *Collector) planned() bool {
 }
 
 // Jobs lists the job names accepted by RunJob.
-var Jobs = []string{"node", "channels", "htlcs", "policies", "closed", "forwards", "fees", "derive"}
+var Jobs = []string{"node", "channels", "htlcs", "policies", "closed", "forwards", "fees", "payments", "graph", "derive"}
 
 // RunJob runs one job by name.
 func (c *Collector) RunJob(ctx context.Context, name string, force bool) error {
@@ -86,6 +88,13 @@ func (c *Collector) RunJob(ctx context.Context, name string, force bool) error {
 		return c.Forwards(ctx)
 	case "fees":
 		return c.Fees(ctx)
+	case "payments":
+		return c.RebalanceCosts(ctx)
+	case "graph":
+		if force {
+			_ = c.Store.SetMeta("last_graph", "")
+		}
+		return c.Graph(ctx)
 	case "derive":
 		return c.Derive(ctx, force)
 	}
@@ -108,8 +117,11 @@ func (c *Collector) Run(ctx context.Context) error {
 		{"policies", time.Hour, start},
 		{"closed", time.Hour, start},
 		{"fees", time.Hour, start},
-		{"derive", 10 * time.Minute, start.Add(2 * time.Minute)},
+		{"payments", 15 * time.Minute, start},
+		{"graph", time.Hour, start.Add(time.Minute)},
+		{"derive", 10 * time.Minute, start.Add(3 * time.Minute)},
 	}
+	go c.StreamFailedHTLCs(ctx)
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	for {
@@ -401,6 +413,9 @@ func (c *Collector) Derive(ctx context.Context, force bool) error {
 	_ = c.Store.SetMeta("last_derive", date)
 	c.logf("derive %s: %d channels %v, %d candidates (kept=%v)", date, res.Channels, res.Labels,
 		res.CandidatesSaved, res.CandidatesKept)
+	for _, ev := range res.ExperimentEvents {
+		c.alert("exp:"+ev, "experiment", "", ev, nil)
+	}
 	for _, id := range res.NewCritical {
 		c.alert("critical:"+id+":"+date, "critical_channel", id,
 			fmt.Sprintf("channel %s became critical", id), nil)

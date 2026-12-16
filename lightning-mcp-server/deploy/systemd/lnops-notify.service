@@ -1,0 +1,32 @@
+[Unit]
+Description=lnops notifications (alerts, flags, approvals; optional Telegram commands)
+After=network-online.target lnd.service
+
+[Service]
+User=lnexec
+Group=lnops
+UMask=0027
+ExecStart=/opt/lnops/bin/lightning-mcp-server notify \
+  --config=/opt/lnops/executor/notify.yaml \
+  --sent-file=/opt/lnops/executor/notify-sent.json \
+  --ops-db=/opt/lnops/data/ops.db \
+  --approvals-dir=/opt/lnops/approvals \
+  --halt-file=/opt/lnops/control/HALT \
+  --guardrails=/opt/lnops/config/guardrails.yaml \
+  --state-dir=/opt/lnops/agent/state \
+  --queue-dir=/opt/lnops/agent/proposals \
+  --lnd-tlscert=/opt/lnops/executor/tls.cert \
+  --lnd-macaroon=/opt/lnops/executor/macaroons/executor.macaroon \
+  --loop-tlscert=/opt/lnops/executor/loop-tls.cert \
+  --loop-macaroon=/opt/lnops/executor/macaroons/loop.macaroon \
+  watch
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/lnops/data /opt/lnops/approvals /opt/lnops/control /opt/lnops/executor /opt/lnops/agent/state /opt/lnops/agent/proposals
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -16,7 +16,31 @@ limits:
   inbound_min_ppm: -500         # inbound fee: discounts only (<= 0)
   inbound_step_ppm: 50
   min_change_interval_hours: 24 # per channel, any policy change
-  fixed_margin_sat: 0           # TODO(§12): liquidity budget margin
+  fixed_margin_sat: 0           # TODO(§12): liquidity budget margin (added to 30d routing income)
+
+  # Circular rebalance: max cost per rebalance = target channel fee_ppm x factor (§6.2).
+  rebalance_fee_factor: 0.8
+  rebalance_min_amount_sat: 50000
+  rebalance_max_amount_sat: 1000000
+  rebalance_daily_budget_sat: 2000   # TODO(§12)
+
+  # Loop (costs are worst-case: swap fee + 3x miner fee + routing cap).
+  loop_max_cost_ppm: 5000
+  loop_max_amount_sat: 2000000
+  loop_max_routing_fee_ppm: 1000
+  loop_sweep_conf_target: 100
+
+  # Channel open / close (always human-approved).
+  open_min_amount_sat: 500000
+  open_max_amount_sat: 2000000
+  open_max_sat_per_vb: 10
+  open_max_payback_days: 365
+  close_idle_days: 90
+  close_max_sat_per_vb: 10
+
+  # Experiments (§7).
+  experiments_max_concurrent: 2
+  experiment_min_days: 14
 
 health:
   watch_idle_days: 14
@@ -33,9 +57,18 @@ max_htlc_min_pct: 10
 max_htlc_max_pct: 99
 max_base_fee_msat: 1000
 
-# Only policy changes can be automatic in this phase.
-auto_actions: [fee_update, inbound_fee_update, max_htlc_update]
-approval_actions: [rebalance, loop_out, loop_in, open_channel, close_channel, experiment_start, experiment_stop]
+# open_channel / close_channel can never be automatic (P6).
+# Phase 2: keep rebalance/loop in approval_actions. Phase 3: move rebalance
+# (and later loop_out/loop_in) to auto_actions once costs are understood.
+auto_actions: [fee_update, inbound_fee_update, max_htlc_update, experiment_start, experiment_stop]
+approval_actions: [rebalance, loop_out, loop_in, open_channel, close_channel]
+
+# External rebalancer (no shell). Placeholders: {from} {to} {amount} {max_ppm} {max_fee_sat}
+# Its macaroon needs invoice + offchain write; give it only to the lnexec user.
+rebalance_cmd: []
+# rebalance_cmd: ["/opt/rebalance-lnd/rebalance.py", "--grpc", "localhost:10009",
+#   "--lnddir", "/opt/lnops/executor/rebalance-lnd", "-f", "{from}", "-t", "{to}",
+#   "-a", "{amount}", "--fee-ppm-limit", "{max_ppm}"]
 
 # Create the HALT file after this many lnd errors in one executor run.
 halt_after_errors: 3

@@ -1,6 +1,6 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.1 (2026-12-16)
+Version: 1.2 (2026-12-16)
 Read this whole file at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
 ---
@@ -64,7 +64,7 @@ STEP 4  ops_end_run(run_id, summary, open_items) ← always last
 | Tool | What it does |
 |---|---|
 | `ops_get_channel(chan_id)` | One-page card for one channel: health, flows (7d/30d), our policy and the peer's policy, balance history, recent changes, experiments, candidate actions |
-| `ops_get_candidates(kind)` | Pre-computed candidate actions. `kind` is one of `fee`, `rebalance`, `loop`, `open`, `close` |
+| `ops_get_candidates(kind)` | Pre-computed candidate actions. `kind` is one of `fee` (free), `rebalance`, `loop` (cost money, need budget), `open`, `close` (weekly only, always go to the human) |
 | `ops_get_budget()` | Liquidity budget: monthly budget, spent, remaining, 90-day net |
 | `ops_get_ledger(limit)` | Recent proposals and what happened to them (executed / dry_run / rejected + reason) |
 | `ops_query_view(view, filters, limit)` | Read a fixed data view (weekly only). Only views listed in `briefing.views` are allowed |
@@ -148,6 +148,30 @@ Always prefer the cheapest action that can work:
 
 If `budget.remaining_sat` is 0 or below, only fee changes are allowed.
 
+Paid candidates already contain the cost ceiling (`max_fee_ppm` or `max_cost_sat`) and are inside the budget when they are created. You may make them **smaller** with `modify` (smaller `amount_sat`, lower `max_fee_ppm` / `max_cost_sat`), never larger. Rebalances and Loop swaps go to the human for approval; you will see the result in `recent_results`.
+
+### 5.5 Control group (A/B)
+
+Channels whose card shows `"ab_group": "A"` are managed by LNDg Auto-Fees as the baseline. They get no candidates. **Never propose anything for them.** In the weekly job, compare the groups with `ops_query_view("v_ab_compare")` and mention the result in the report.
+
+### 5.6 Experiments
+
+Start an experiment only in the weekly job, with a free-form proposal:
+
+```json
+{
+  "type": "experiment_start",
+  "target": { "chan_id": "..." },
+  "action": { "exp_id": "EXP-006", "title": "...", "chan_id": "...", "variable": "inbound_fee_ppm", "value": -50, "days": 14, "purpose": "normal" },
+  "rationale": "...", "evidence": [ ... ], "expected_effect": "...", "review_after_days": 14
+}
+```
+
+- `variable` is exactly one of `fee_ppm`, `inbound_fee_ppm`, `max_htlc_msat`. The change must also respect the normal fee limits.
+- Only `healthy` channels (or `watch` with `"purpose": "recovery"`), never top-20% channels, never a channel that already has an experiment.
+- Write the plan in `kb/experiments/<exp_id>.md` (template `experiments/TEMPLATE.md`) in the same run.
+- To stop or conclude, submit `experiment_stop` with `{"exp_id", "reason", "revert": true|false, "conclusion"?}`. The todo tells you when.
+
 ### 5.4 After a rejection
 
 Before proposing for a channel, check `briefing.recent_results` for that channel. If a similar proposal was rejected in the last 7 days, **do not resubmit it**. Either skip, or propose something smaller and explain how it addresses the rejection reason. The submit tool also returns a `warnings` entry when this happens.
@@ -174,10 +198,10 @@ Do **not** propose new channels or closes in the daily job.
 Goal: judge experiments, update knowledge, plan next week.
 
 1. Read the briefing.
-2. For each `experiment_conclude` item: read its log (`ops_read_kb`), compare the metric to the control, and write the conclusion as one of `supported`, `not_supported`, `inconclusive`. **`inconclusive` is a normal, good answer when the numbers are small or noisy.**
+2. For each `experiment_conclude` item: read its log (`ops_read_kb`), compare the metric to the control, write the result in the log with `ops_write_kb`, then submit `experiment_stop` with the conclusion (`supported`, `not_supported`, `inconclusive`). **`inconclusive` is a normal, good answer when the numbers are small or noisy.**
 3. For the `playbook_review` item: update `playbook.md` only from concluded experiments. Each rule must have a confidence (`low` / `medium` / `high`) and the experiment IDs that support it. Never raise a rule to `high` from a single experiment.
 4. For each `postmortem` item: write or update the peer note at the item's `path` (peer files are named by pubkey prefix, never by alias). Say why the peer most likely closed the channel, using numbers from the ledger and views.
-5. If the todo asks for it, review `open` / `close` candidates. Open and close proposals always go to the human; write a careful rationale including payback days and budget impact.
+5. For the `review_open_close` item, review its `open` / `close` candidates. Open and close proposals always go to the human; accept only with a rationale that states payback days (or idle days for closes) and budget impact. `graph_exploratory` opens have no demand evidence: skip them unless the playbook supports them.
 6. Propose at most one new experiment, using `kb/experiments/TEMPLATE.md`. One variable only.
 7. Write the weekly report to the path in the `weekly_report` item.
 8. `ops_end_run`.

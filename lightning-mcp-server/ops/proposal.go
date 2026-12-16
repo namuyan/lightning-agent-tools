@@ -229,7 +229,7 @@ func ValidateFree(p FreeProposal, allowed []string) error {
 	if !contains(allowed, p.Type) {
 		ve.add("type %q is not allowed in this run (allowed: %s)", p.Type, strings.Join(allowed, ", "))
 	}
-	needsChan := p.Type != ActionOpenChannel && p.Type != ActionExperimentStart
+	needsChan := p.Type != ActionOpenChannel && p.Type != ActionExperimentStart && p.Type != ActionExperimentStop
 	if needsChan && p.Target.ChanID == "" {
 		ve.add("target.chan_id is required for type %q", p.Type)
 	}

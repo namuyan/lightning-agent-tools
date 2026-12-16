@@ -1,9 +1,13 @@
 package ops
 
 // SchemaVersion is bumped whenever the DDL below changes.
-const SchemaVersion = 1
+//
+//	v1: initial tables and views
+//	v2: liquidity_costs, graph_nodes, ab_groups, experiment columns; views
+//	    are dropped and recreated on every migration.
+const SchemaVersion = 2
 
-// schemaSQL creates the ops.db tables and views (PROJECT.md §9).
+// tablesSQL creates the ops.db tables (PROJECT.md §9).
 //
 // Conventions: timestamps are unix seconds (INTEGER), chan_id is stored as
 // TEXT (decimal short channel id) to stay JSON-safe, amounts are sat unless
@@ -12,7 +16,7 @@ const SchemaVersion = 1
 // The database deliberately uses the default rollback journal (not WAL) so
 // that the agent user can open it with mode=ro without write access to the
 // directory.
-const schemaSQL = `
+const tablesSQL = `
 CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -129,6 +133,7 @@ CREATE TABLE IF NOT EXISTS loop_quotes (
   cost_sat     INTEGER NOT NULL,
   detail       TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_loop_quotes ON loop_quotes(direction, ts);
 
 CREATE TABLE IF NOT EXISTS channel_daily (
   date          TEXT NOT NULL,
@@ -186,8 +191,65 @@ CREATE TABLE IF NOT EXISTS experiments (
   stop_condition_met  INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE VIEW IF NOT EXISTS v_channel_flow_7d AS
-WITH f AS (SELECT * FROM forwards WHERE ts >= CAST(strftime('%s','now') AS INTEGER) - 7*86400)
+-- Actual liquidity costs, reconciled from lnd payments (circular
+-- rebalances), loopd swaps and on-chain transactions. The budget is computed
+-- from this table, not from estimates.
+CREATE TABLE IF NOT EXISTS liquidity_costs (
+  ref         TEXT PRIMARY KEY,
+  ts          INTEGER NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('rebalance','loop_out','loop_in','open','close')),
+  chan_id     TEXT NOT NULL DEFAULT '',
+  amount_sat  INTEGER NOT NULL DEFAULT 0,
+  cost_sat    INTEGER NOT NULL DEFAULT 0,
+  estimated   INTEGER NOT NULL DEFAULT 0,
+  detail      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_liq_ts ON liquidity_costs(ts);
+
+CREATE TABLE IF NOT EXISTS graph_nodes (
+  date            TEXT NOT NULL,
+  pubkey          TEXT NOT NULL,
+  alias           TEXT NOT NULL DEFAULT '',
+  num_channels    INTEGER NOT NULL,
+  capacity_sat    INTEGER NOT NULL,
+  median_fee_ppm  INTEGER NOT NULL,
+  last_update     INTEGER NOT NULL,
+  has_address     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (date, pubkey)
+);
+
+-- A/B control groups (PROJECT.md §7.3). Group A is managed by LNDg
+-- Auto-Fees; the agent and the executor never touch its policies.
+CREATE TABLE IF NOT EXISTS ab_groups (
+  chan_id      TEXT PRIMARY KEY,
+  grp          TEXT NOT NULL CHECK (grp IN ('A','B')),
+  pair_id      INTEGER NOT NULL,
+  assigned_at  INTEGER NOT NULL,
+  synced_at    INTEGER NOT NULL DEFAULT 0
+);
+`
+
+// experimentColumnsV2 are added to experiments by the v2 migration.
+var experimentColumnsV2 = []struct{ name, ddl string }{
+	{"variable", "TEXT NOT NULL DEFAULT ''"},
+	{"value", "INTEGER NOT NULL DEFAULT 0"},
+	{"baseline", "TEXT NOT NULL DEFAULT ''"},
+	{"stop_reason", "TEXT NOT NULL DEFAULT ''"},
+	{"conclusion", "TEXT NOT NULL DEFAULT ''"},
+	{"created_at", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+// viewNames lists every view so that migrations can drop and recreate them.
+var viewNames = []string{
+	"v_channel_flow_7d", "v_channel_flow_30d", "v_failed_htlc_7d", "v_failed_htlc_30d",
+	"v_rebalance_cost", "v_channel_pnl", "v_budget_status", "v_ab_compare",
+}
+
+const nowSQL = `CAST(strftime('%s','now') AS INTEGER)`
+
+const viewsSQL = `
+CREATE VIEW v_channel_flow_7d AS
+WITH f AS (SELECT * FROM forwards WHERE ts >= ` + nowSQL + ` - 7*86400)
 SELECT chan_id,
        SUM(out_sat) AS out_sat, SUM(in_sat) AS in_sat,
        CAST(SUM(fee_msat)/1000 AS INTEGER) AS fee_sat,
@@ -198,8 +260,8 @@ FROM (
   SELECT chan_in, 0, amt_in_msat/1000, 0, 0, 1 FROM f
 ) GROUP BY chan_id;
 
-CREATE VIEW IF NOT EXISTS v_channel_flow_30d AS
-WITH f AS (SELECT * FROM forwards WHERE ts >= CAST(strftime('%s','now') AS INTEGER) - 30*86400)
+CREATE VIEW v_channel_flow_30d AS
+WITH f AS (SELECT * FROM forwards WHERE ts >= ` + nowSQL + ` - 30*86400)
 SELECT chan_id,
        SUM(out_sat) AS out_sat, SUM(in_sat) AS in_sat,
        CAST(SUM(fee_msat)/1000 AS INTEGER) AS fee_sat,
@@ -210,43 +272,73 @@ FROM (
   SELECT chan_in, 0, amt_in_msat/1000, 0, 0, 1 FROM f
 ) GROUP BY chan_id;
 
-CREATE VIEW IF NOT EXISTS v_failed_htlc_7d AS
+CREATE VIEW v_failed_htlc_7d AS
 SELECT chan_out AS chan_id, reason, COUNT(*) AS n, SUM(amount_sat) AS amount_sat
 FROM failed_htlcs
-WHERE ts >= CAST(strftime('%s','now') AS INTEGER) - 7*86400
+WHERE ts >= ` + nowSQL + ` - 7*86400
 GROUP BY chan_out, reason;
 
-CREATE VIEW IF NOT EXISTS v_rebalance_cost AS
-SELECT type AS method, COUNT(*) AS n, SUM(amount_sat) AS amount_sat, SUM(cost_sat) AS cost_sat,
-       CASE WHEN SUM(amount_sat) > 0 THEN CAST(SUM(cost_sat)*1000000/SUM(amount_sat) AS INTEGER) ELSE NULL END AS cost_ppm
-FROM ledger
-WHERE verdict = 'executed' AND type IN ('rebalance','loop_out','loop_in')
-GROUP BY type;
+CREATE VIEW v_failed_htlc_30d AS
+SELECT chan_out AS chan_id, reason, COUNT(*) AS n, SUM(amount_sat) AS amount_sat
+FROM failed_htlcs
+WHERE ts >= ` + nowSQL + ` - 30*86400
+GROUP BY chan_out, reason;
 
-CREATE VIEW IF NOT EXISTS v_channel_pnl AS
+CREATE VIEW v_rebalance_cost AS
+SELECT kind AS method, COUNT(*) AS n, SUM(amount_sat) AS amount_sat, SUM(cost_sat) AS cost_sat,
+       CASE WHEN SUM(amount_sat) > 0 THEN CAST(SUM(cost_sat)*1000000/SUM(amount_sat) AS INTEGER) ELSE NULL END AS cost_ppm
+FROM liquidity_costs
+WHERE kind IN ('rebalance','loop_out','loop_in') AND ts >= ` + nowSQL + ` - 90*86400
+GROUP BY kind;
+
+CREATE VIEW v_channel_pnl AS
 WITH inc AS (
   SELECT chan_out AS chan_id, CAST(SUM(fee_msat)/1000 AS INTEGER) AS income_sat
-  FROM forwards WHERE ts >= CAST(strftime('%s','now') AS INTEGER) - 30*86400
+  FROM forwards WHERE ts >= ` + nowSQL + ` - 30*86400
   GROUP BY chan_out
 ), cost AS (
   SELECT chan_id, SUM(cost_sat) AS cost_sat
-  FROM ledger WHERE verdict = 'executed' AND ts >= CAST(strftime('%s','now') AS INTEGER) - 30*86400
+  FROM liquidity_costs WHERE ts >= ` + nowSQL + ` - 30*86400
   GROUP BY chan_id
 )
 SELECT inc.chan_id, inc.income_sat, COALESCE(cost.cost_sat,0) AS cost_sat,
        inc.income_sat - COALESCE(cost.cost_sat,0) AS pnl_30d_sat
 FROM inc LEFT JOIN cost ON cost.chan_id = inc.chan_id;
 
-CREATE VIEW IF NOT EXISTS v_budget_status AS
+CREATE VIEW v_budget_status AS
 SELECT
   (SELECT COALESCE(CAST(SUM(fee_msat)/1000 AS INTEGER),0) FROM forwards
-     WHERE ts >= CAST(strftime('%s','now') AS INTEGER) - 30*86400) AS income_30d_sat,
-  (SELECT COALESCE(SUM(cost_sat),0) FROM ledger WHERE verdict='executed'
-     AND ts >= CAST(strftime('%s','now') AS INTEGER) - 30*86400) AS cost_30d_sat,
+     WHERE ts >= ` + nowSQL + ` - 30*86400) AS income_30d_sat,
+  (SELECT COALESCE(SUM(cost_sat),0) FROM liquidity_costs
+     WHERE ts >= ` + nowSQL + ` - 30*86400) AS cost_30d_sat,
   (SELECT COALESCE(CAST(SUM(fee_msat)/1000 AS INTEGER),0) FROM forwards
-     WHERE ts >= CAST(strftime('%s','now') AS INTEGER) - 90*86400) AS income_90d_sat,
-  (SELECT COALESCE(SUM(cost_sat),0) FROM ledger WHERE verdict='executed'
-     AND ts >= CAST(strftime('%s','now') AS INTEGER) - 90*86400) AS cost_90d_sat;
+     WHERE ts >= ` + nowSQL + ` - 90*86400) AS income_90d_sat,
+  (SELECT COALESCE(SUM(cost_sat),0) FROM liquidity_costs
+     WHERE ts >= ` + nowSQL + ` - 90*86400) AS cost_90d_sat,
+  (SELECT COALESCE(SUM(cost_sat),0) FROM liquidity_costs
+     WHERE kind = 'rebalance' AND ts >= ` + nowSQL + ` - 86400) AS rebalance_24h_sat;
+
+CREATE VIEW v_ab_compare AS
+WITH fw AS (
+  SELECT chan_out AS chan_id, amt_out_msat/1000 AS out_sat, 0 AS in_sat, fee_msat
+  FROM forwards WHERE ts >= ` + nowSQL + ` - 30*86400
+  UNION ALL
+  SELECT chan_in, 0, amt_in_msat/1000, 0
+  FROM forwards WHERE ts >= ` + nowSQL + ` - 30*86400
+), per_chan AS (
+  SELECT g.chan_id, g.grp,
+         COALESCE((SELECT SUM(out_sat + in_sat) FROM fw WHERE fw.chan_id = g.chan_id), 0) AS volume_sat,
+         COALESCE((SELECT CAST(SUM(fee_msat)/1000 AS INTEGER) FROM fw WHERE fw.chan_id = g.chan_id), 0) AS income_sat,
+         (SELECT COUNT(*) FROM channel_daily d WHERE d.chan_id = g.chan_id
+            AND d.date >= date('now','-30 days') AND (d.local_ratio < 0.2 OR d.local_ratio > 0.8)) AS days_outside_band,
+         COALESCE((SELECT SUM(cost_sat) FROM liquidity_costs c WHERE c.chan_id = g.chan_id
+            AND c.ts >= ` + nowSQL + ` - 30*86400), 0) AS cost_sat
+  FROM ab_groups g
+)
+SELECT grp, COUNT(*) AS channels, SUM(volume_sat) AS volume_30d_sat, SUM(income_sat) AS income_30d_sat,
+       SUM(cost_sat) AS cost_30d_sat, SUM(income_sat) - SUM(cost_sat) AS net_30d_sat,
+       ROUND(AVG(days_outside_band), 1) AS avg_days_outside_20_80
+FROM per_chan GROUP BY grp;
 `
 
 // QueryableViews lists the views ops_query_view may read, with the columns
@@ -255,7 +347,9 @@ var QueryableViews = map[string][]string{
 	"v_channel_flow_7d":  {"chan_id"},
 	"v_channel_flow_30d": {"chan_id"},
 	"v_failed_htlc_7d":   {"chan_id", "reason"},
+	"v_failed_htlc_30d":  {"chan_id", "reason"},
 	"v_rebalance_cost":   {"method"},
 	"v_channel_pnl":      {"chan_id"},
 	"v_budget_status":    {},
+	"v_ab_compare":       {"grp"},
 }

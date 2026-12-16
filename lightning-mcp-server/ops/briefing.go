@@ -145,6 +145,12 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 	}
 	candByChan := map[string][]string{}
 	for _, c := range cands {
+		if c.Kind == "open" || c.Kind == "close" {
+			continue // reviewed in the weekly job only
+		}
+		if c.Kind != "fee" && b.Budget.RemainingSat <= 0 {
+			continue
+		}
 		candByChan[c.ChanID] = append(candByChan[c.ChanID], c.ID)
 	}
 
@@ -219,18 +225,17 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 		}
 	}
 
-	exps, _ := in.Store.Experiments("running")
-	today := now.Format("2006-01-02")
+	exps, _ := in.Store.Experiments("running", "ended")
 	for _, e := range exps {
 		b.ActiveExperiments = append(b.ActiveExperiments, e)
 		switch {
-		case e.StopConditionMet:
+		case e.StopConditionMet && e.Status == "running":
 			add(TodoItem{Kind: "experiment_stop", ExpID: e.ID, ChanID: e.ChanID,
-				Note: "stop condition met: submit a free-form experiment_stop proposal with action {\"exp_id\": \"" + e.ID + "\"}"})
-		case in.Job == JobWeekly && e.EndDate != "" && e.EndDate <= today:
+				Note: "stop condition met (" + e.StopReason + "): submit a free-form experiment_stop proposal with action {\"exp_id\": \"" + e.ID + "\", \"revert\": true, \"reason\": \"...\"}"})
+		case e.Status == "ended" && in.Job == JobWeekly:
 			add(TodoItem{Kind: "experiment_conclude", ExpID: e.ID, ChanID: e.ChanID, Path: e.KBPath,
-				Note: "experiment ended: write conclusion supported / not_supported / inconclusive"})
-		case in.Job == JobDaily:
+				Note: "experiment ended: write the result in its kb log, then submit experiment_stop with action {\"exp_id\": \"" + e.ID + "\", \"conclusion\": \"supported|not_supported|inconclusive\", \"revert\": false|true, \"reason\": \"...\"}"})
+		case e.Status == "running" && in.Job == JobDaily:
 			add(TodoItem{Kind: "experiment_check", ExpID: e.ID, ChanID: e.ChanID,
 				Note: "write one ops_experiment_note with today's numbers"})
 		}
@@ -243,6 +248,16 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 				add(TodoItem{Kind: "postmortem", ChanID: c.ChanID, Path: PeerFileName(c.PeerPubkey),
 					Note: "peer closed this channel: record why it was likely closed"})
 			}
+		}
+		var paid []string
+		for _, c := range cands {
+			if c.Kind == "open" || c.Kind == "close" {
+				paid = append(paid, c.ID)
+			}
+		}
+		if len(paid) > 0 {
+			add(TodoItem{Kind: "review_open_close", CandidateIDs: paid,
+				Note: "open/close candidates always go to the human: accept only with payback days and budget impact in the rationale, otherwise skip"})
 		}
 		add(TodoItem{Kind: "playbook_review", Path: "playbook.md",
 			Note: "update rules only from concluded experiments; never raise to high from one experiment"})

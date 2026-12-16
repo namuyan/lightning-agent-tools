@@ -1,0 +1,20 @@
+# /opt/lnops/executor/notify.yaml  (owner lnexec, mode 0400: contains secrets)
+min_severity: info        # info | warning | critical
+
+telegram:
+  bot_token: "123456:ABC..."   # from @BotFather
+  chat_id: 123456789           # your private chat with the bot
+  commands: false              # true enables /approve /reject /halt /list /status from this chat only
+
+# smtp:
+#   host: smtp.example.com
+#   port: 587
+#   tls: starttls              # or implicit (port 465)
+#   username: lnops@example.com
+#   password: "..."
+#   from: lnops@example.com
+#   to: [me@example.com]
+
+# webhook:                     # e.g. a self-hosted ntfy topic
+#   url: https://ntfy.example.com/lnops
+#   headers: {Priority: high}
