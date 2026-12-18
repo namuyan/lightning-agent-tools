@@ -26,7 +26,7 @@ vi /opt/lnops/scb/scb.env         # SCB_DEST_DIRS を別ディスクのパスに
 /opt/lnops/scb/scb-backup.sh check
 ./install.sh --enable             # path と timer を有効化
 ```
-- 別ディスクは必ずマウントされた状態で、`SCB_DEST_DIRS` の親（または自身）がマウントポイントであること。未マウントなら `SCB_REQUIRE_MOUNT=1` がコピーを拒否して通知する（ルートのディスクに誤って書くのを防ぐ）。
+- 別ディスクはマウントされた状態で、`SCB_DEST_DIRS` が LND_DIR と別のデバイス上にあること（深いパスでも可）。未マウントだとルートのディスク上の空ディレクトリになるため、`SCB_REQUIRE_MOUNT=1` が拒否して通知する。確認：`findmnt -T <保存先>`
 - 必要なもの：`lncli`、`python3`、`curl`、`sha256sum`。macaroon は readonly のみ使う。
 - 動作確認：`journalctl -u lnops-scb.service -u lnops-scb-check.service --since today`
 

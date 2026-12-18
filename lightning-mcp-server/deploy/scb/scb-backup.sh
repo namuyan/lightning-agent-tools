@@ -71,9 +71,16 @@ sync_once() {
   old_ifs=$IFS; IFS=:
   for d in $SCB_DEST_DIRS; do
     IFS=$old_ifs
-    if [ "$SCB_REQUIRE_MOUNT" = 1 ] && ! mountpoint -q "$d" 2>/dev/null &&
-       ! mountpoint -q "$(dirname "$d")" 2>/dev/null; then
-      errors="$errors; $d is not on a mounted disk"; IFS=:; continue
+    if [ "$SCB_REQUIRE_MOUNT" = 1 ]; then
+      # The destination (or its nearest existing parent) must be on a different
+      # device than the lnd data. An unmounted mount point is an empty directory
+      # on the root disk, so it fails this test too.
+      probe=$d
+      while [ ! -e "$probe" ] && [ "$probe" != / ]; do probe=$(dirname "$probe"); done
+      if [ "$(stat -c %d "$probe")" = "$(stat -c %d "$LND_DIR")" ]; then
+        errors="$errors; $d is on the same disk as $LND_DIR (not mounted? check: findmnt -T $d)"
+        IFS=:; continue
+      fi
     fi
     mkdir -p "$d" || { errors="$errors; cannot create $d"; IFS=:; continue; }
     latest="$d/channel.backup.latest"
