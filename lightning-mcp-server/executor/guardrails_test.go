@@ -34,7 +34,7 @@ func TestEvaluate(t *testing.T) {
 		{"ok-down", prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 300.0}), time.Time{}, VerdictAuto, ""},
 		{"too-big", prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 200.0}), time.Time{}, VerdictReject, "exceeds 25%"},
 		{"too-soon", prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 300.0}), now.Add(-2 * time.Hour), VerdictReject, "minimum interval"},
-		{"over-max", prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 3000.0}), time.Time{}, VerdictReject, "outside"},
+		{"over-max", prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 7000.0}), time.Time{}, VerdictReject, "outside"},
 		{"extra-key", prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 300.0, "time_lock_delta": 9.0}), time.Time{}, VerdictReject, "not allowed"},
 		{"inbound-ok", prop(ops.ActionInboundFeeUpdate, map[string]any{"inbound_fee_ppm": -50.0}), time.Time{}, VerdictAuto, ""},
 		{"inbound-positive", prop(ops.ActionInboundFeeUpdate, map[string]any{"inbound_fee_ppm": 10.0}), time.Time{}, VerdictReject, "discounts only"},
