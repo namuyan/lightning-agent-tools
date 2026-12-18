@@ -95,7 +95,19 @@ in the last 24 h:
 | local ≤ 20 % | inbound discount −50 ppm (floor −500); if draining, raise fee ≤ 25 % |
 | balanced but idle ≥ 14 d | lower outbound fee by ≤ 25 % |
 
-## Setup (Phase 0)
+## Docker (recommended)
+
+`lightning-mcp-server/deploy/docker/` runs `collect`, `execute` (every 15 min),
+`quotes` (every 6 h) and `notify` as one compose stack, with `serve` available
+as the `mcp` service (profile `agent`). One host user owns `/opt/lnops`;
+privilege separation is done by mounts (the `mcp` container never sees the
+executor or Loop credentials, `approvals/`, or a writable `ops.db`). lnd,
+loopd and LNDg stay outside the stack (`network_mode: host`). See
+`deploy/docker/README.md` (Japanese) for setup and daily operation.
+
+The systemd setup below is kept as an alternative.
+
+## Setup (Phase 0, systemd)
 
 ```bash
 # users and groups

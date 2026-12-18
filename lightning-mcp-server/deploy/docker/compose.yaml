@@ -1,0 +1,147 @@
+# lnops: collector, executor, Loop quotes and notifications in one stack.
+#
+#   cd lightning-mcp-server/deploy/docker
+#   cp .env.example .env            # then edit
+#   docker compose build
+#   docker compose up -d
+#
+# One host user owns /opt/lnops. Privilege separation (PROJECT.md P2) is done
+# by mounts: each container sees only the credentials its mode needs. The
+# agent-facing MCP server (mcp) never gets the executor or Loop credentials,
+# the approvals directory, or write access to ops.db and guardrails.yaml.
+#
+# lnd and loopd are expected on this host (network_mode: host, so
+# localhost:10009 and localhost:8081 work and lnd's tls.cert matches).
+
+name: lnops
+
+x-common: &common
+  image: lnops:local
+  pull_policy: never
+  network_mode: host
+  user: "${LNOPS_UID:-1000}:${LNOPS_GID:-1000}"
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+x-env: &env
+  TZ: ${TZ:-Asia/Tokyo}
+  LND_GRPC_HOST: ${LND_GRPC_HOST:-localhost:10009}
+
+services:
+
+  # Polls lnd with the readonly macaroon and writes ops.db (always running).
+  collect:
+    <<: *common
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *env
+      LND_TLS_CERT: /secrets/tls.cert
+      LND_MACAROON: /secrets/readonly.macaroon
+    command: ["lnops", "collect"]
+    volumes:
+      - ${LNOPS_DIR:-/opt/lnops}/data:/opt/lnops/data
+      - ${LNOPS_DIR:-/opt/lnops}/agent/state:/opt/lnops/agent/state
+      - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
+      - ${LNOPS_DIR:-/opt/lnops}/control:/opt/lnops/control:ro
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/readonly:/secrets:ro
+
+  # Processes queued proposals every 15 minutes (replaces lnops-execute.timer).
+  # Human commands:  docker compose exec execute lnops execute list
+  execute:
+    <<: *common
+    restart: unless-stopped
+    depends_on: [collect]
+    environment: &exec_env
+      <<: *env
+      LND_TLS_CERT: /secrets/tls.cert
+      LND_MACAROON: /secrets/executor.macaroon
+      LOOP_REST_URL: ${LOOP_REST_URL:-https://localhost:8081}
+      LOOP_TLS_CERT: /loop/tls.cert
+      LOOP_MACAROON: /loop/loop.macaroon
+      LNOPS_FORCE_DRY_RUN: ${LNOPS_FORCE_DRY_RUN:-1}
+      LNDG_URL: ${LNDG_URL:-}
+      LNDG_USER: ${LNDG_USER:-}
+      LNDG_PASSWORD_FILE: ${LNDG_PASSWORD_FILE:-}
+    command: ["every", "900", "lnops", "execute", "run"]
+    volumes: &exec_volumes
+      - ${LNOPS_DIR:-/opt/lnops}/data:/opt/lnops/data
+      - ${LNOPS_DIR:-/opt/lnops}/agent/proposals:/opt/lnops/agent/proposals
+      - ${LNOPS_DIR:-/opt/lnops}/agent/state:/opt/lnops/agent/state
+      - ${LNOPS_DIR:-/opt/lnops}/approvals:/opt/lnops/approvals
+      - ${LNOPS_DIR:-/opt/lnops}/control:/opt/lnops/control
+      - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/executor:/secrets:ro
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/loop:/loop:ro
+
+  # Loop quotes and swap cost reconciliation every 6 hours.
+  quotes:
+    <<: *common
+    restart: unless-stopped
+    depends_on: [collect]
+    environment:
+      <<: *env
+      LOOP_REST_URL: ${LOOP_REST_URL:-https://localhost:8081}
+      LOOP_TLS_CERT: /loop/tls.cert
+      LOOP_MACAROON: /loop/loop.macaroon
+    command: ["every", "21600", "lnops", "execute", "quotes"]
+    volumes:
+      - ${LNOPS_DIR:-/opt/lnops}/data:/opt/lnops/data
+      - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/loop:/loop:ro
+
+  # Telegram / e-mail / webhook notifications and optional Telegram commands.
+  notify:
+    <<: *common
+    restart: unless-stopped
+    depends_on: [collect]
+    environment: *exec_env
+    command:
+      - lnops
+      - notify
+      - --config=/opt/lnops/notify/notify.yaml
+      - --sent-file=/opt/lnops/notify/sent.json
+      - watch
+    volumes:
+      - ${LNOPS_DIR:-/opt/lnops}/data:/opt/lnops/data
+      - ${LNOPS_DIR:-/opt/lnops}/agent/proposals:/opt/lnops/agent/proposals
+      - ${LNOPS_DIR:-/opt/lnops}/agent/state:/opt/lnops/agent/state
+      - ${LNOPS_DIR:-/opt/lnops}/approvals:/opt/lnops/approvals
+      - ${LNOPS_DIR:-/opt/lnops}/control:/opt/lnops/control
+      - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/executor:/secrets:ro
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/loop:/loop:ro
+      - ${LNOPS_DIR:-/opt/lnops}/notify:/opt/lnops/notify
+
+  # The agent's MCP server (stdio). Not started by `up`; the agent runner
+  # launches it per run. Manual test:
+  #   docker compose run --rm -T mcp < requests.jsonl
+  #   docker compose run --rm -T mcp lnops serve --live=grpc --ops --profile=weekly
+  mcp:
+    <<: *common
+    profiles: ["agent"]
+    environment:
+      <<: *env
+      LND_TLS_CERT: /secrets/tls.cert
+      LND_MACAROON: /secrets/readonly.macaroon
+    command: ["lnops", "serve", "--live=grpc", "--ops", "--profile=daily"]
+    stdin_open: true
+    volumes:
+      - ${LNOPS_DIR:-/opt/lnops}/data:/opt/lnops/data:ro
+      - ${LNOPS_DIR:-/opt/lnops}/agent/proposals:/opt/lnops/agent/proposals
+      - ${LNOPS_DIR:-/opt/lnops}/agent/state:/opt/lnops/agent/state
+      - ${LNOPS_DIR:-/opt/lnops}/agent/kb:/opt/lnops/agent/kb
+      - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
+      - ${LNOPS_DIR:-/opt/lnops}/control:/opt/lnops/control:ro
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/readonly:/secrets:ro
