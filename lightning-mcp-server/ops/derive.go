@@ -147,6 +147,12 @@ func daysSince(now time.Time, ts sql.NullInt64) int {
 	return int(now.Sub(time.Unix(ts.Int64, 0)).Hours() / 24)
 }
 
+// OwnOutageGrace is how long after our own node was down or unsynced a
+// peer that is offline is not counted against the peer (reconnecting,
+// especially over Tor, takes a few minutes). It matches the 15-minute
+// peer sampling interval.
+const OwnOutageGrace = 15 * time.Minute
+
 // ComputeMetrics builds ChannelMetrics for the given open channels.
 func (s *Store) ComputeMetrics(now time.Time, chans []ChannelState) ([]ChannelMetrics, error) {
 	f7, err := s.flows("v_channel_flow_7d")
@@ -224,9 +230,18 @@ func (s *Store) ComputeMetrics(now time.Time, chans []ChannelState) ([]ChannelMe
 			m.DaysOutsideSevere = TrailingDaysOutside(ratios, 0.1, 0.9)
 		}
 
+		// Peer uptime over 7 days, ignoring samples taken while our own
+		// node was down, unsynced or in a planned stop (or had been within
+		// the previous OwnOutageGrace): peers drop off during our own
+		// restarts, and that is not the peer's fault.
 		var avg sql.NullFloat64
-		_ = s.DB.QueryRow(`SELECT AVG(online) FROM peer_uptime WHERE pubkey=? AND ts>=?`,
-			c.PeerPubkey, now.Add(-7*24*time.Hour).Unix()).Scan(&avg)
+		_ = s.DB.QueryRow(`SELECT AVG(p.online) FROM peer_uptime p
+			WHERE p.pubkey=? AND p.ts>=?
+			  AND NOT EXISTS (SELECT 1 FROM node_uptime n
+			    WHERE n.ts BETWEEN p.ts - ? AND p.ts
+			      AND (n.online=0 OR n.synced_chain=0 OR n.planned=1))`,
+			c.PeerPubkey, now.Add(-7*24*time.Hour).Unix(),
+			int64(OwnOutageGrace/time.Second)).Scan(&avg)
 		if avg.Valid {
 			m.PeerUptime7dPct = round2(avg.Float64 * 100)
 		}

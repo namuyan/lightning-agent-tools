@@ -25,9 +25,16 @@ func TestScoreHealth(t *testing.T) {
 		want HealthLabel
 	}{
 		{"healthy", func(m *ChannelMetrics) {}, HealthHealthy},
-		{"idle14", func(m *ChannelMetrics) { m.DaysSinceFwdIn = 15 }, HealthWatch},
-		{"idle30", func(m *ChannelMetrics) { m.DaysSinceFwdOut = 31 }, HealthDanger},
+		{"idle14", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn = 15, 16 }, HealthWatch},
+		{"idle30", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn = 31, 40 }, HealthDanger},
+		{"idle30-in-never", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn = 31, -1 }, HealthDanger},
 		{"never-forwarded-old", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn = -1, -1 }, HealthDanger},
+		// One direction recent, the other never/stale: flowing, but one-way.
+		{"one-way-out-only", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn = 0, -1 }, HealthWatch},
+		{"one-way-in-only", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn = -1, 0 }, HealthWatch},
+		{"one-way-stale-in", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn = 1, 40 }, HealthWatch},
+		{"both-recent", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn = 1, 25 }, HealthHealthy},
+		{"one-way-new-channel", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn, m.AgeDays = 0, -1, 3 }, HealthHealthy},
 		{"never-forwarded-new", func(m *ChannelMetrics) { m.DaysSinceFwdOut, m.DaysSinceFwdIn, m.AgeDays = -1, -1, 3 }, HealthHealthy},
 		{"band7", func(m *ChannelMetrics) { m.DaysOutsideMild = 7 }, HealthWatch},
 		{"band14severe", func(m *ChannelMetrics) { m.DaysOutsideMild, m.DaysOutsideSevere = 20, 14 }, HealthDanger},
@@ -46,6 +53,31 @@ func TestScoreHealth(t *testing.T) {
 		if got.Label != c.want {
 			t.Errorf("%s: got %s want %s (%v)", c.name, got.Label, c.want, got.Reasons)
 		}
+	}
+}
+
+// The 2026-12-19 production case: forwards out today, never in. Must not
+// claim "no forward for <age> days".
+func TestScoreHealthOneWayReason(t *testing.T) {
+	m := baseMetrics()
+	m.AgeDays, m.DaysSinceFwdOut, m.DaysSinceFwdIn = 226, 0, -1
+	got := ScoreHealth(m, DefaultHealthThresholds())
+	if got.Label != HealthWatch || len(got.Reasons) != 1 ||
+		got.Reasons[0] != "watch: one-way flow: outbound forwards only (inbound forwards: none on record)" {
+		t.Fatalf("got %s %v", got.Label, got.Reasons)
+	}
+	if idleDays(m) != 0 {
+		t.Fatalf("idle: %d", idleDays(m))
+	}
+	m.DaysSinceFwdOut = -1
+	got = ScoreHealth(m, DefaultHealthThresholds())
+	if got.Label != HealthDanger || got.Reasons[0] != "danger: no forward on record (channel age 226 days)" {
+		t.Fatalf("never: %s %v", got.Label, got.Reasons)
+	}
+	m.DaysSinceFwdOut, m.DaysSinceFwdIn = 40, 35
+	got = ScoreHealth(m, DefaultHealthThresholds())
+	if got.Label != HealthDanger || got.Reasons[0] != "danger: no forward in either direction for 35 days" {
+		t.Fatalf("idle: %s %v", got.Label, got.Reasons)
 	}
 }
 
@@ -73,7 +105,7 @@ func TestLimitsSteps(t *testing.T) {
 	if got := l.FeeUp(0); got != 50 {
 		t.Fatalf("up 0: %d", got)
 	}
-	if got := l.FeeUp(2400); got != 2500 {
+	if got := l.FeeUp(5000); got != 6000 {
 		t.Fatalf("up cap: %d", got)
 	}
 }
@@ -85,9 +117,9 @@ func TestGenerateFeeCandidates(t *testing.T) {
 	light := baseMetrics()
 	light.ChanID, light.LocalSat, light.DaysOutsideMild, light.Flow7dOutSat = "2", 100_000, 8, 5000
 	idle := baseMetrics()
-	idle.ChanID, idle.DaysSinceFwdOut = "3", 20
+	idle.ChanID, idle.DaysSinceFwdOut, idle.DaysSinceFwdIn = "3", 20, 20
 	recent := baseMetrics()
-	recent.ChanID, recent.DaysSinceFwdOut, recent.HoursSinceChange = "4", 20, 3
+	recent.ChanID, recent.DaysSinceFwdOut, recent.DaysSinceFwdIn, recent.HoursSinceChange = "4", 20, 20, 3
 	healthy := baseMetrics()
 	healthy.ChanID = "5"
 

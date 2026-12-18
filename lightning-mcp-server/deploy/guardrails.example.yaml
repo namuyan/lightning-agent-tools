@@ -12,7 +12,7 @@ limits:
   fee_step_max_pct: 25          # max relative change per fee update
   fee_step_from_zero_ppm: 50    # first step when the current fee is 0
   fee_min_ppm: 0
-  fee_max_ppm: 2500
+  fee_max_ppm: 6000            # observed: below ~2500 ppm channels drained at once; ~6000 stopped the drain
   inbound_min_ppm: -500         # inbound fee: discounts only (<= 0)
   inbound_step_ppm: 50
   min_change_interval_hours: 24 # per channel, any policy change
@@ -52,6 +52,7 @@ health:
   critical_inactive_hours: 24
   critical_htlc_expiry_blocks: 40
   grace_days: 7                 # new channels are not judged on idleness
+  watch_one_way_days: 30        # forwards in one direction only for N days -> watch
 
 max_htlc_min_pct: 10
 max_htlc_max_pct: 99

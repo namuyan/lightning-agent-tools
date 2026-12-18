@@ -15,6 +15,9 @@ type HealthThresholds struct {
 	CriticalExpiryBlks  int     `json:"critical_htlc_expiry_blocks" yaml:"critical_htlc_expiry_blocks"`
 	// New channels younger than this are not judged on idleness.
 	GraceDays int `json:"grace_days" yaml:"grace_days"`
+	// A channel that forwards in one direction only (the other direction
+	// has no forward for this many days, or none on record) is "watch".
+	WatchOneWayDays int `json:"watch_one_way_days" yaml:"watch_one_way_days"`
 }
 
 // DefaultHealthThresholds returns the initial thresholds.
@@ -29,24 +32,66 @@ func DefaultHealthThresholds() HealthThresholds {
 		CriticalInactiveHrs: 24,
 		CriticalExpiryBlks:  40,
 		GraceDays:           7,
+		WatchOneWayDays:     30,
 	}
 }
 
-// idleDays returns the number of days without a forward in either direction
-// (the larger of the two "days since" counters), bounded by channel age.
-// "Never" (-1) counts as the channel age.
+// normDays maps a "days since" counter to a comparable value: -1 ("never
+// seen") stays -1, and values above the channel age are capped at the age.
+func normDays(m ChannelMetrics, d int) int {
+	if d < 0 {
+		return -1
+	}
+	if m.AgeDays >= 0 && d > m.AgeDays {
+		return m.AgeDays
+	}
+	return d
+}
+
+// idleDays returns the number of days since the most recent forward in
+// either direction. Only when neither direction has a forward on record is
+// the channel age used (the channel has never forwarded). A channel that
+// forwards in one direction only is not idle; see oneWay.
 func idleDays(m ChannelMetrics) int {
-	norm := func(d int) int {
-		if d < 0 || (m.AgeDays >= 0 && d > m.AgeDays) {
-			return m.AgeDays
-		}
-		return d
-	}
-	out, in := norm(m.DaysSinceFwdOut), norm(m.DaysSinceFwdIn)
-	if out > in {
+	out, in := normDays(m, m.DaysSinceFwdOut), normDays(m, m.DaysSinceFwdIn)
+	switch {
+	case out < 0 && in < 0:
+		return m.AgeDays
+	case out < 0:
+		return in
+	case in < 0:
 		return out
+	case out < in:
+		return out
+	default:
+		return in
 	}
-	return in
+}
+
+// neverForwarded reports whether neither direction has a forward on record.
+func neverForwarded(m ChannelMetrics) bool {
+	return m.DaysSinceFwdOut < 0 && m.DaysSinceFwdIn < 0
+}
+
+// oneWay reports whether the channel forwards in one direction only: one
+// direction had a forward within the last `days` days and the other has
+// none on record or none for at least `days` days. dir is the direction
+// that is missing ("in" or "out") and stale is its day count (-1 = none on
+// record).
+func oneWay(m ChannelMetrics, days int) (dir string, stale int, ok bool) {
+	if days <= 0 {
+		return "", 0, false
+	}
+	out, in := normDays(m, m.DaysSinceFwdOut), normDays(m, m.DaysSinceFwdIn)
+	recent := func(d int) bool { return d >= 0 && d < days }
+	staleDir := func(d int) bool { return d < 0 || d >= days }
+	switch {
+	case recent(out) && staleDir(in):
+		return "in", in, true
+	case recent(in) && staleDir(out):
+		return "out", out, true
+	}
+	return "", 0, false
 }
 
 // ScoreHealth classifies one channel. It is a pure function so that the
@@ -80,12 +125,28 @@ func ScoreHealth(m ChannelMetrics, t HealthThresholds) HealthResult {
 	// --- danger / watch: idleness -------------------------------------
 	judgeIdle := m.AgeDays < 0 || m.AgeDays >= t.GraceDays
 	idle := idleDays(m)
+	idleReason := fmt.Sprintf("no forward in either direction for %d days", idle)
+	if neverForwarded(m) {
+		idleReason = fmt.Sprintf("no forward on record (channel age %d days)", idle)
+	}
 	if judgeIdle {
 		switch {
 		case idle >= t.DangerIdleDays:
-			raise(HealthDanger, fmt.Sprintf("no forward for %d days", idle))
+			raise(HealthDanger, idleReason)
 		case idle >= t.WatchIdleDays:
-			raise(HealthWatch, fmt.Sprintf("no forward for %d days", idle))
+			raise(HealthWatch, idleReason)
+		}
+		// Flowing, but only one way: the balance will end up on one side.
+		if idle < t.WatchIdleDays {
+			if dir, stale, ok := oneWay(m, t.WatchOneWayDays); ok {
+				flowing := map[string]string{"in": "outbound", "out": "inbound"}[dir]
+				missing := "none on record"
+				if stale >= 0 {
+					missing = fmt.Sprintf("none for %d days", stale)
+				}
+				raise(HealthWatch, fmt.Sprintf("one-way flow: %s forwards only (%s forwards: %s)",
+					flowing, dir+"bound", missing))
+			}
 		}
 	}
 

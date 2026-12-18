@@ -54,7 +54,7 @@ func DefaultLimits() Limits {
 		FeeStepMaxPct:      25,
 		FeeStepFromZeroPPM: 50,
 		FeeMinPPM:          0,
-		FeeMaxPPM:          2500,
+		FeeMaxPPM:          6000,
 		InboundMinPPM:      -500,
 		InboundStepPPM:     50,
 		MinChangeHours:     24,
