@@ -1,0 +1,2 @@
+# Local settings (UIDs, LNDg user); never commit
+.env
