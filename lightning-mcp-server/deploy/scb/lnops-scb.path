@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch lnd channel.backup
+
+[Path]
+PathChanged=@SCB_FILE@
+# Also fires if the file is replaced atomically.
+PathModified=@SCB_FILE@
+Unit=lnops-scb.service
+
+[Install]
+WantedBy=multi-user.target

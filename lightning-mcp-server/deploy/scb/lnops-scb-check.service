@@ -1,0 +1,8 @@
+[Unit]
+Description=lnops SCB daily check (sync, verify, channel count, OK message)
+After=lnd.service
+
+[Service]
+Type=oneshot
+User=@USER@
+ExecStart=@BIN@/scb-backup.sh check

@@ -1,0 +1,9 @@
+[Unit]
+Description=lnops SCB daily check
+
+[Timer]
+OnCalendar=*-*-* 04:20
+Persistent=true
+
+[Install]
+WantedBy=timers.target
