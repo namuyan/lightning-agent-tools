@@ -357,7 +357,7 @@ status() {
   echo "test readonly: $(test_readonly)"
   echo "test executor: $(test_executor)"
   echo "test loop:     $(test_loop)"
-  echo "loop DB backup: $(loop_backup_age) h ago"
+  a=$(loop_backup_age); [ "$a" = never ] && echo "loop DB backup: never" || echo "loop DB backup: $a h ago"
   echo "compose dir: ${COMPOSE_DIR:-NOT SET}"
   echo "dependent units after lnd renewal: $LOOP_UNIT $LND_DEPENDENT_UNITS"
   echo "dependent containers after lnd renewal: ${LND_DEPENDENT_CONTAINERS:-none}"
