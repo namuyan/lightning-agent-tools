@@ -92,8 +92,8 @@ func str(desc string) map[string]any { return map[string]any{"type": "string", "
 func (s *Service) Register(r Registrar) []string {
 	defs := []toolDef{
 		{&mcp.Tool{Name: "ops_get_instructions",
-			Description: "CALL THIS FIRST in every run and chat session. Returns AGENT.md, your operating instructions, exactly as installed on the owner's server (version, sha256, content). Follow this copy; do not use copies from other places (e.g. GitHub).",
-			InputSchema: schema(map[string]any{})},
+			Description: "CALL THIS FIRST in every run and chat session. Returns AGENT.md, your operating instructions, exactly as installed on the owner's server (version, sha256, content). In a scheduled run pass job (daily, weekly or alert) to get only what that job needs; in a chat with the owner omit job to get the whole file. Follow this copy; do not use copies from other places (e.g. GitHub).",
+			InputSchema: schema(map[string]any{"job": map[string]any{"type": "string", "enum": []string{"daily", "weekly", "alert"}}})},
 			s.handleInstructions, all},
 		{&mcp.Tool{Name: "ops_get_briefing",
 			Description: "CALL RIGHT AFTER ops_get_instructions. Returns everything for this run: node status, health summary, budget, limits, allowed_actions, an ordered todo list, experiments, pending proposals, recent results, last run summary, playbook rules.",
@@ -108,8 +108,9 @@ func (s *Service) Register(r Registrar) []string {
 			}, "run_id", "summary")},
 			s.handleEndRun, all},
 		{&mcp.Tool{Name: "ops_get_channel",
-			Description: "One-page card for one channel: health and reasons, flows 7d/30d, our and the peer's policy, balance history, recent ledger entries, experiments and candidate actions.",
-			InputSchema: schema(map[string]any{"chan_id": str("decimal channel id from the briefing")}, "chan_id")},
+			Description: "Card for one channel: health and reasons, metrics (flows 7d/30d, fees), our and the peer's policy, balance history, recent ledger entries, predictions, experiments and candidate actions. detail \"summary\" (default) is short; use \"full\" only when you need the long history.",
+			InputSchema: schema(map[string]any{"chan_id": str("decimal channel id from the briefing"),
+				"detail": map[string]any{"type": "string", "enum": []string{"summary", "full"}}}, "chan_id")},
 			s.handleChannel, all},
 		{&mcp.Tool{Name: "ops_get_candidates",
 			Description: "Pre-computed candidate actions with numbers. kind: fee, rebalance, loop (daily and weekly), open, close (weekly only).",
@@ -118,6 +119,10 @@ func (s *Service) Register(r Registrar) []string {
 		{&mcp.Tool{Name: "ops_get_fee_policy",
 			Description: "The fee policy: the band table that charge-lnd applies three times a day (active or not, the table, when it was approved), which band each channel is in now with the fee the table gives (simulation on the latest balances), and the last charge-lnd run.",
 			InputSchema: schema(map[string]any{})}, s.handleFeePolicy, all},
+		{&mcp.Tool{Name: "ops_check_fee_policy",
+			Description: "Check a fee policy table WITHOUT submitting it: validation errors, the simulation on today's balances (band and fee per channel) and the risk level the owner would see. Use it to make a table smaller before ops_submit_proposal.",
+			InputSchema: schema(map[string]any{"policy": map[string]any{"type": "object"}}, "policy")},
+			s.handleCheckFeePolicy, dw},
 		{&mcp.Tool{Name: "ops_get_budget", Description: "Liquidity budget: monthly budget, spent, remaining, 90-day net.",
 			InputSchema: schema(map[string]any{})}, s.handleBudget, all},
 		{&mcp.Tool{Name: "ops_get_ledger", Description: "Recent proposals and what happened to them (executed / dry_run / rejected + reason).",
@@ -134,7 +139,7 @@ func (s *Service) Register(r Registrar) []string {
 			InputSchema: schema(map[string]any{"path": str("path relative to kb/")}, "path")},
 			s.handleReadKB, all},
 		{&mcp.Tool{Name: "ops_submit_proposal",
-			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (English, >=2 numbers),\"summary_ja\" (Japanese, 1-3 sentences for the owner; required for accept/modify on the remote server),\"review_after_days\",\"modifications\"?,\"prediction\"}. Free form (weekly, or experiment_stop): {type,target,action,rationale,summary_ja,evidence,expected_effect,review_after_days,prediction}. prediction is required for accept/modify (except experiments, open, close) and optional for skip: {\"metric\": one of briefing.predictions.metrics, \"op\": \"at_least\"|\"at_most\", \"value\", \"by_days\": 1-60, \"confidence\": low|medium|high}. The code records the baseline and grades it; you never grade your own predictions.",
+			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (English, >=2 numbers),\"summary_ja\" (Japanese, 1-3 sentences for the owner; required for accept/modify on the remote server),\"review_after_days\",\"modifications\"?,\"prediction\"}. Free form (weekly; in daily only experiment_stop and fee_policy_update): {type,target,action,rationale,summary_ja,evidence,expected_effect,review_after_days,prediction}. fee_policy_update: action {\"policy\": {...}} (AGENT.md 5.8; check it first with ops_check_fee_policy), target {}, and prediction.chan_id is required because there is no target channel. prediction is required for accept/modify (except experiments, open, close) and optional for skip: {\"metric\": one of briefing.predictions.metrics, \"op\": \"at_least\"|\"at_most\", \"value\", \"by_days\": 1-60, \"confidence\": low|medium|high}. The code records the baseline and grades it; you never grade your own predictions.",
 			InputSchema: schema(map[string]any{"proposal": map[string]any{"type": "object"}}, "proposal")},
 			s.handleSubmit, dw},
 		{&mcp.Tool{Name: "ops_experiment_note", Description: "Append a dated note with today's numbers to an experiment log.",
@@ -254,7 +259,13 @@ func (s *Service) handleInstructions(ctx context.Context, req *mcp.CallToolReque
 	if err != nil {
 		return fail("%v. Tell the owner; meanwhile follow the copy you already have, or do only ops_get_briefing and ops_end_run.", err)
 	}
-	return okJSON(in)
+	job := strArg(args(req), "job")
+	if job != "" && !ops.ValidJob(job) {
+		return fail("job must be daily, weekly or alert (or omit it for the whole file)")
+	}
+	out, omitted := in.ForJob(job)
+	out.Job, out.Omitted = job, omitted
+	return okJSON(out)
 }
 
 func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -318,7 +329,11 @@ func (s *Service) handleChannel(ctx context.Context, req *mcp.CallToolRequest) (
 		"local_ratio": h.Metrics.LocalRatio(),
 		"balance":     ops.BalanceSide(h.Metrics.LocalRatio()),
 	}
-	if preds, err := s.cfg.Store.Predictions("", id, s.cfg.Now().Add(-90*24*time.Hour).Unix(), 10); err == nil {
+	npred := 5
+	if strArg(args(req), "detail") == "full" {
+		npred = 10
+	}
+	if preds, err := s.cfg.Store.Predictions("", id, s.cfg.Now().Add(-90*24*time.Hour).Unix(), npred); err == nil {
 		list := make([]map[string]any, 0, len(preds))
 		for _, r := range preds {
 			list = append(list, ops.PredictionBrief(r))
@@ -334,14 +349,30 @@ func (s *Service) handleChannel(ctx context.Context, req *mcp.CallToolRequest) (
 			}
 		}
 	}
-	if p, err := s.cfg.Store.PolicyHistory(id, "local", 5); err == nil {
-		card["our_policy_history"] = p
+	full := strArg(args(req), "detail") == "full"
+	card["detail"] = "summary"
+	if full {
+		card["detail"] = "full"
+		if p, err := s.cfg.Store.PolicyHistory(id, "local", 5); err == nil {
+			card["our_policy_history"] = p
+		}
+	} else if p, ok := s.cfg.Store.LatestPolicy(id, "local"); ok {
+		card["our_policy"] = map[string]any{"fee_ppm": p.FeePPM, "base_fee_msat": p.BaseFeeMsat,
+			"inbound_fee_ppm": p.InboundFeePPM, "max_htlc_msat": p.MaxHTLCMsat, "disabled": p.Disabled}
 	}
 	if p, ok := s.cfg.Store.LatestPolicy(id, "remote"); ok {
-		card["peer_policy"] = p
+		if full {
+			card["peer_policy"] = p
+		} else {
+			card["peer_policy"] = map[string]any{"fee_ppm": p.FeePPM, "inbound_fee_ppm": p.InboundFeePPM, "disabled": p.Disabled}
+		}
 	}
-	if bh, err := s.cfg.Store.BalanceHistory(id, 14); err == nil {
-		card["balance_history_14d"] = bh
+	days := 7
+	if full {
+		days = 14
+	}
+	if bh, err := s.cfg.Store.BalanceHistory(id, days); err == nil {
+		card[fmt.Sprintf("balance_history_%dd", days)] = bh
 	}
 	if _, cands, err := s.cfg.Store.Candidates(date, ""); err == nil {
 		var mine []ops.Candidate
@@ -350,12 +381,29 @@ func (s *Service) handleChannel(ctx context.Context, req *mcp.CallToolRequest) (
 				mine = append(mine, c)
 			}
 		}
-		card["candidates"] = mine
+		if full {
+			card["candidates"] = mine
+		} else {
+			// The facts repeat the metrics above.
+			short := make([]map[string]any, 0, len(mine))
+			for _, c := range mine {
+				short = append(short, map[string]any{"id": c.ID, "type": c.Type, "action": c.Action,
+					"current": c.Current, "reason": c.Reason, "expected_effect": c.ExpectedEffect})
+			}
+			card["candidates"] = short
+		}
 	}
 	if led, err := s.cfg.Store.Ledger(s.cfg.Now().Add(-30*24*time.Hour).Unix(), 200); err == nil {
+		max := 5
+		if full {
+			max = 10
+		}
 		var mine []ops.LedgerEntry
 		for _, e := range led {
-			if e.ChanID == id && len(mine) < 10 {
+			if e.ChanID == id && len(mine) < max {
+				if !full {
+					e.Detail = ""
+				}
 				mine = append(mine, e)
 			}
 		}
@@ -364,7 +412,7 @@ func (s *Service) handleChannel(ctx context.Context, req *mcp.CallToolRequest) (
 	if exps, err := s.cfg.Store.Experiments(); err == nil {
 		var mine []ops.Experiment
 		for _, e := range exps {
-			if e.ChanID == id {
+			if e.ChanID == id && (full || e.Status == "running") {
 				mine = append(mine, e)
 			}
 		}
@@ -639,39 +687,17 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 	var risk *ops.Risk
 	var feeSim []ops.FeeSim
 	if p.Type == ops.ActionFeePolicyUpdate {
-		pol, err := ops.ParseFeePolicy(p.Action["policy"])
+		chk, err := s.checkFeePolicy(p.Action["policy"], now)
 		if err != nil {
 			return fail("%v", err)
 		}
-		chs, err := s.cfg.Store.FeeChannels()
-		if err != nil {
-			return fail("could not read channels: %v", err)
+		if chk.SameAsCurrent {
+			return fail("this table is the same as the current one (%s); nothing to change", chk.Replaces)
 		}
-		open := map[string]bool{}
-		for _, c := range chs {
-			open[c.ChanID] = true
-		}
-		if err := pol.Validate(s.cfg.Limits, open); err != nil {
-			return fail("fee policy: %v", err)
-		}
-		cur, ok, _ := ops.LoadFeePolicy(ops.FeePolicyStatePath(s.cfg.Queue.StateDir))
-		replaces := "none"
-		if ok {
-			replaces = cur.SHA
-			if cur.SHA == pol.SHA() {
-				return fail("this table is the same as the current one (%s); nothing to change", cur.SHA)
-			}
-		}
-		p.Current = map[string]any{"policy_sha": replaces}
-		feeSim = pol.Simulate(chs)
-		var last time.Time
-		if ts, ok := s.cfg.Store.LastFeePolicyChange(); ok {
-			last = time.Unix(ts, 0)
-		}
-		r := ops.FeePolicyRisk(feeSim, last, now, s.cfg.Limits)
-		risk = &r
-		if r.Exceeded() {
-			warnings = append(warnings, "beyond guide limits ("+r.Text()+"): the owner sees this as risk "+r.Level+"; make the change smaller if you can")
+		p.Current = map[string]any{"policy_sha": chk.Replaces}
+		feeSim, risk = chk.Simulation, &chk.Risk
+		if chk.Risk.Exceeded() {
+			warnings = append(warnings, "beyond guide limits ("+chk.Risk.Text()+"): the owner sees this as risk "+chk.Risk.Level+"; make the change smaller if you can")
 		}
 	}
 	if p.Decision != ops.DecisionSkip && isPolicyType(p.Type) && p.Target.ChanID != "" {
@@ -703,6 +729,56 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		"decision": p.Decision, "action": p.Action, "proposals_left": left,
 		"warnings": warnings, "risk": risk, "simulation": feeSim,
 	})
+}
+
+type feePolicyCheck struct {
+	OK            bool         `json:"ok"`
+	SHA           string       `json:"sha"`
+	Replaces      string       `json:"replaces"`
+	SameAsCurrent bool         `json:"same_as_current,omitempty"`
+	Simulation    []ops.FeeSim `json:"simulation"`
+	Risk          ops.Risk     `json:"risk"`
+	TableJA       []string     `json:"table_ja"`
+}
+
+// checkFeePolicy validates a table (absolute limits) and simulates it.
+func (s *Service) checkFeePolicy(raw any, now time.Time) (feePolicyCheck, error) {
+	var c feePolicyCheck
+	pol, err := ops.ParseFeePolicy(raw)
+	if err != nil {
+		return c, err
+	}
+	chs, err := s.cfg.Store.FeeChannels()
+	if err != nil {
+		return c, fmt.Errorf("could not read channels: %v", err)
+	}
+	open := map[string]bool{}
+	for _, ch := range chs {
+		open[ch.ChanID] = true
+	}
+	if err := pol.Validate(s.cfg.Limits, open); err != nil {
+		return c, fmt.Errorf("fee policy: %v", err)
+	}
+	c.OK, c.SHA, c.Replaces, c.TableJA = true, pol.SHA(), "none", pol.TableJA()
+	if cur, ok, _ := ops.LoadFeePolicy(ops.FeePolicyStatePath(s.cfg.Queue.StateDir)); ok {
+		c.Replaces = cur.SHA
+		c.SameAsCurrent = cur.SHA == c.SHA
+	}
+	c.Simulation = pol.Simulate(chs)
+	var last time.Time
+	if ts, ok := s.cfg.Store.LastFeePolicyChange(); ok {
+		last = time.Unix(ts, 0)
+	}
+	c.Risk = ops.FeePolicyRisk(c.Simulation, last, now, s.cfg.Limits)
+	return c, nil
+}
+
+func (s *Service) handleCheckFeePolicy(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	chk, err := s.checkFeePolicy(args(req)["policy"], s.cfg.Now())
+	if err != nil {
+		return fail("%v", err)
+	}
+	return okJSON(chk)
 }
 
 func (s *Service) handleFeePolicy(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

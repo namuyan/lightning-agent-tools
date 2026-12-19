@@ -62,3 +62,30 @@ func TestSummaryJAValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInstructionsForJob(t *testing.T) {
+	src := "# A\nVersion: 1\n\n## 5. P\n\n<!-- jobs: daily,weekly -->\n### 5.1 Easy\ne\n\n<!-- jobs: weekly -->\n### 5.6 Exp\nx\n#### sub\ny\n\n### 5.4 Rej\nr\n\n## 6. Jobs\n\n<!-- jobs: daily -->\n### 6.1 daily\nd\n\n<!-- jobs: weekly -->\n### 6.2 weekly\nw\n\n## 7. End\nz\n"
+	in := Instructions{Content: src}
+	d, om := in.ForJob("daily")
+	for _, want := range []string{"5.1 Easy", "5.4 Rej", "6.1 daily", "7. End"} {
+		if !strings.Contains(d.Content, want) {
+			t.Fatalf("daily misses %q:\n%s", want, d.Content)
+		}
+	}
+	for _, not := range []string{"5.6 Exp", "#### sub", "6.2 weekly", "<!--"} {
+		if strings.Contains(d.Content, not) {
+			t.Fatalf("daily must not have %q:\n%s", not, d.Content)
+		}
+	}
+	if len(om) != 2 {
+		t.Fatalf("omitted: %v", om)
+	}
+	full, om := in.ForJob("")
+	if !strings.Contains(full.Content, "6.2 weekly") || len(om) != 0 {
+		t.Fatal("no job: whole file")
+	}
+	a, _ := in.ForJob("alert")
+	if strings.Contains(a.Content, "5.1 Easy") || !strings.Contains(a.Content, "7. End") {
+		t.Fatalf("alert:\n%s", a.Content)
+	}
+}

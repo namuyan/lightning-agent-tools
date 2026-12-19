@@ -93,6 +93,23 @@ func TestFeePolicyEndToEnd(t *testing.T) {
 		"evidence":        []any{map[string]any{"source": "ops_get_fee_policy"}},
 		"expected_effect": "fewer drains", "review_after_days": 7,
 		"prediction": map[string]any{"chan_id": ok2, "metric": "local_ratio", "op": "at_least", "value": 0.05, "by_days": 7, "confidence": "low"}}
+	chk, isErr := call(t, r, "ops_check_fee_policy", map[string]any{"policy": policy})
+	if isErr || chk["ok"] != true || chk["replaces"] != "none" {
+		t.Fatalf("check: %v", chk)
+	}
+	if sim, _ := chk["simulation"].([]any); len(sim) != 3 {
+		t.Fatalf("check simulation: %v", chk)
+	}
+	if pend, _ := q.PendingProposals(); len(pend) != 0 {
+		t.Fatal("check must not queue anything")
+	}
+	card, isErr := call(t, r, "ops_get_channel", map[string]any{"chan_id": heavy})
+	if isErr || card["detail"] != "summary" || card["our_policy_history"] != nil {
+		t.Fatalf("summary card: %v", card)
+	}
+	if full, _ := call(t, r, "ops_get_channel", map[string]any{"chan_id": heavy, "detail": "full"}); full["detail"] != "full" {
+		t.Fatalf("full card: %v", full)
+	}
 	res, isErr := call(t, r, "ops_submit_proposal", map[string]any{"proposal": prop})
 	if isErr {
 		t.Fatalf("submit: %v", res["error"])

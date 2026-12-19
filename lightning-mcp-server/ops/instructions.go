@@ -23,7 +23,9 @@ type InstructionsInfo struct {
 // Instructions is AGENT.md as installed on the server.
 type Instructions struct {
 	InstructionsInfo
-	Content string `json:"content"`
+	Job     string   `json:"job,omitempty"`
+	Omitted []string `json:"omitted_sections,omitempty"`
+	Content string   `json:"content"`
 }
 
 var versionRe = regexp.MustCompile(`(?m)^Version:\s*(\S+)`)
@@ -64,4 +66,55 @@ func InstructionsInfoOf(path string) *InstructionsInfo {
 		return &InstructionsInfo{Error: err.Error()}
 	}
 	return &in.InstructionsInfo
+}
+
+// Job-specific instructions: a line "<!-- jobs: weekly -->" (or
+// "daily,weekly", ...) right before a markdown heading limits that section,
+// up to the next heading of the same or a higher level, to those jobs.
+var jobsMarkerRe = regexp.MustCompile(`^<!--\s*jobs:\s*([a-z, ]+)\s*-->\s*$`)
+
+// ForJob returns the instructions for one job: sections marked for other
+// jobs are left out. An empty job returns the whole file. The version and
+// sha256 stay those of the whole file.
+func (in Instructions) ForJob(job string) (Instructions, []string) {
+	in.Content = strings.ReplaceAll(in.Content, "\r\n", "\n")
+	lines := strings.Split(in.Content, "\n")
+	var out, omitted []string
+	skipLevel := 0 // >0: skipping a section of this heading level
+	var pending []string
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if lvl := headingLevel(line); lvl > 0 && skipLevel > 0 && lvl <= skipLevel {
+			skipLevel = 0
+		}
+		if m := jobsMarkerRe.FindStringSubmatch(line); m != nil {
+			pending = strings.Split(strings.ReplaceAll(m[1], " ", ""), ",")
+			continue
+		}
+		if pending != nil {
+			lvl := headingLevel(line)
+			if lvl > 0 && job != "" && !contains(pending, job) {
+				skipLevel = lvl
+				omitted = append(omitted, strings.TrimSpace(strings.TrimLeft(line, "#")))
+			}
+			pending = nil
+		}
+		if skipLevel > 0 {
+			continue
+		}
+		out = append(out, line)
+	}
+	in.Content = strings.Join(out, "\n")
+	return in, omitted
+}
+
+func headingLevel(line string) int {
+	n := 0
+	for n < len(line) && line[n] == '#' {
+		n++
+	}
+	if n == 0 || n >= len(line) || line[n] != ' ' {
+		return 0
+	}
+	return n
 }

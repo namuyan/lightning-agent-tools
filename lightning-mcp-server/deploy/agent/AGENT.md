@@ -1,9 +1,11 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.6 (2026-12-19: fee policy for charge-lnd, 5.8; risk levels)
+Version: 1.7 (2026-12-19: per-job instructions, ops_check_fee_policy, short channel cards)
 Read this whole file at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
 **Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again.
+
+In a scheduled run, call `ops_get_instructions(job=<your job>)`: you get only the sections that job needs (`omitted_sections` lists the rest). In a chat with the owner, call it without `job` to get the whole file.
 
 ---
 
@@ -64,7 +66,7 @@ You run as **Meta Muse** with a custom connector to the owner's server (the `ops
 Every run follows the same steps. Do not skip or reorder them.
 
 ```
-STEP 0  ops_get_instructions()                  ← always first: read and follow it
+STEP 0  ops_get_instructions(job=<your job>)    ← always first: read and follow it
 STEP 1  ops_get_briefing(job=<your job>)
 STEP 2  Work through briefing.todo, top to bottom
 STEP 3  Submit proposals / notes / flags (only what the todo asks for)
@@ -92,13 +94,14 @@ STEP 4  ops_end_run(run_id, summary, open_items) ← always last
 
 | Tool | What it does |
 |---|---|
-| `ops_get_channel(chan_id)` | One-page card for one channel: health, flows (7d/30d), our policy and the peer's policy, balance history, recent changes, experiments, candidate actions |
+| `ops_get_channel(chan_id, detail)` | Card for one channel: health, flows (7d/30d), our policy and the peer's policy, balance history, recent changes, predictions, experiments, candidate actions. The default `detail: "summary"` is short (7 days, 5 entries); ask for `"full"` only when you need the longer history |
 | `ops_get_candidates(kind)` | Pre-computed candidate actions. `kind` is one of `fee` (free), `rebalance`, `loop` (cost money, need budget), `open`, `close` (weekly only, always go to the human) |
 | `ops_get_budget()` | Liquidity budget: monthly budget, spent, remaining, 90-day net |
 | `ops_get_ledger(limit)` | Recent proposals and what happened to them (executed / dry_run / rejected + reason) |
 | `ops_query_view(view, filters, limit)` | Read a fixed data view (weekly only). Only views listed in `briefing.views` are allowed |
 | `ops_read_kb(path)` | Read a knowledge-base file (playbook, peer notes, experiment logs) |
 | `ops_get_fee_policy()` | The fee policy (band table) that charge-lnd applies, which band each channel is in now and the fee it gives, the last charge-lnd run (see 5.8) |
+| `ops_check_fee_policy(policy)` | Checks a table without submitting it: errors, simulation, risk level (see 5.8) |
 
 Live node tools (`node_*`), if you have them, exist for verification only. Use them only if the briefing data looks wrong or stale. The remote connector (Muse) does not offer them.
 
@@ -128,6 +131,7 @@ The server computes these labels. You do not compute them yourself.
 
 ## 5. Proposals
 
+<!-- jobs: daily,weekly -->
 ### 5.1 The easy way (use this almost always)
 
 The server already computed candidate actions with numbers. Your job is to **review** them and **decide**.
@@ -151,6 +155,7 @@ The server already computed candidate actions with numbers. Your job is to **rev
 - `prediction` is required for `accept` and `modify` (see 5.7).
 - `summary_ja` is required for `accept` and `modify` on the remote connector (optional for `skip`). It is what the owner reads on Telegram next to the approve/reject buttons, instead of the English rationale. 1-3 short Japanese sentences, at most 600 characters: what you propose, the key numbers (same as in the rationale), and why. Do not add anything that is not in the rationale; keep numbers, units and channel ids exactly as the tools return them.
 
+<!-- jobs: daily,weekly -->
 ### 5.7 Predictions (how you are evaluated)
 
 **Your main score is how often your predictions come true.** Every `accept` / `modify` (except experiments, open and close) needs one prediction: one number you expect on one channel after some days.
@@ -191,6 +196,7 @@ Rules:
 - A `skip` may carry a prediction too: what you expect if nothing is done (for example `local_ratio at_most 0.1` on a draining channel). These are graded the same way and are the only predictions graded while the node is in dry-run.
 - A proposal that never takes effect (dry-run, rejected, error) has its prediction marked `void`. That is not counted against you.
 
+<!-- jobs: daily,weekly -->
 ### 5.2 The free-form way (weekly job only; `experiment_stop` and `fee_policy_update` also in daily)
 
 Only when no candidate fits and the todo asks for it. All fields are required:
@@ -211,6 +217,7 @@ Only when no candidate fits and the todo asks for it. All fields are required:
 
 `prediction` is required except for `experiment_start`, `experiment_stop`, `open_channel` and `close_channel` (see 5.7). Allowed `type` values are listed in the briefing under `allowed_actions`.
 
+<!-- jobs: daily,weekly -->
 ### 5.8 Fee policy (charge-lnd)
 
 Outbound fees are set by **charge-lnd** three times a day (01:00, 09:00, 17:00 local time) from a **band table** that the owner approved. You do not change single fees; you review the table and, when the data supports it, propose a new one. When a table is active there are no `fee_update` candidates.
@@ -242,10 +249,12 @@ The table (free-form proposal, daily or weekly; always approved by the owner):
 - Conditions: `min_ratio` / `max_ratio` (our side ÷ (our + their side), 0 to 1) and `min_local_balance_sat` / `max_local_balance_sat`. A band needs at least one.
 - Fees: `fee_ppm` (fixed), or `"strategy": "proportional"` with `min_fee_ppm` and `max_fee_ppm` (higher as our side empties: min + (1 - ratio) × (max - min)).
 - Absolute limits (the server refuses otherwise): every fee within `fee_min_ppm`..`fee_max_ppm`, at most 8 bands, names of lowercase letters, digits and `-`, `min_fee_ppm_delta` 50 to 2000, overrides only for our open channels. Base fee is always 0; inbound fees are not touched.
-- The submit result has a `simulation` (each channel's band and fee on today's balances) and a `risk` level. Guide limits: the largest simulated fee change (vs `fee_step_max_pct`) and the time since the last table change (vs `min_change_interval_hours`). Above them is allowed but shown to the owner as 🟡 or 🔴; prefer small steps.
+- **Check before you submit**: `ops_check_fee_policy(policy)` returns the same validation, `simulation` (each channel's band and fee on today's balances) and `risk` without sending anything to the owner. If it is 🟡 or 🔴, try a smaller change first. The submit result repeats them.
+- Guide limits: the largest simulated fee change (vs `fee_step_max_pct`) and the time since the last table change (vs `min_change_interval_hours`). Above them is allowed but shown to the owner as 🟡 or 🔴; prefer small steps.
 - Change the table rarely (about once a week, in the weekly `fee_policy_review` item). Each change resets what the predictions can teach.
 - The prediction names one channel (`chan_id`) the change is mainly for.
 
+<!-- jobs: daily,weekly -->
 ### 5.3 How to choose between actions for an unbalanced channel
 
 Always prefer the cheapest action that can work:
@@ -261,10 +270,12 @@ If `budget.remaining_sat` is 0 or below, only fee changes are allowed.
 
 Paid candidates already contain the cost ceiling (`max_fee_ppm` or `max_cost_sat`) and are inside the budget when they are created. You may make them **smaller** with `modify` (smaller `amount_sat`, lower `max_fee_ppm` / `max_cost_sat`), never larger. Rebalances and Loop swaps go to the human for approval; you will see the result in `recent_results`.
 
+<!-- jobs: weekly -->
 ### 5.5 Control group (A/B)
 
 Not in use for now (too few channels to compare). If a channel card ever shows `"ab_group": "A"`, that channel is managed by LNDg Auto-Fees as the baseline: it gets no candidates and **you must never propose anything for it**. Only then, compare the groups in the weekly job with `ops_query_view("v_ab_compare")`.
 
+<!-- jobs: weekly -->
 ### 5.6 Experiments
 
 Start an experiment only in the weekly job, with a free-form proposal:
@@ -283,6 +294,7 @@ Start an experiment only in the weekly job, with a free-form proposal:
 - Write the plan in `kb/experiments/<exp_id>.md` (template `experiments/TEMPLATE.md`) in the same run.
 - To stop or conclude, submit `experiment_stop` with `{"exp_id", "reason", "revert": true|false, "conclusion"?}`. The todo tells you when.
 
+<!-- jobs: daily,weekly -->
 ### 5.4 After a rejection
 
 Before proposing for a channel, check `briefing.recent_results` for that channel. If a similar proposal was rejected in the last 7 days, **do not resubmit it**. Either skip, or propose something smaller and explain how it addresses the rejection reason. The submit tool also returns a `warnings` entry when this happens.
@@ -291,6 +303,7 @@ Before proposing for a channel, check `briefing.recent_results` for that channel
 
 ## 6. Jobs
 
+<!-- jobs: daily -->
 ### 6.1 `daily` — daily care (most runs)
 
 Goal: keep every channel alive with small, cheap actions.
@@ -304,6 +317,7 @@ Goal: keep every channel alive with small, cheap actions.
 
 Do **not** propose new channels or closes in the daily job.
 
+<!-- jobs: weekly -->
 ### 6.2 `weekly` — review and learning
 
 Goal: judge experiments, update knowledge, plan next week.
@@ -319,6 +333,7 @@ Goal: judge experiments, update knowledge, plan next week.
 9. Write the weekly report to the path in the `weekly_report` item.
 10. `ops_end_run`.
 
+<!-- jobs: alert -->
 ### 6.3 `alert` — something just happened
 
 Goal: describe the situation for the human. Do not try to fix it.

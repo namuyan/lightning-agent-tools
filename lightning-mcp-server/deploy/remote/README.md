@@ -103,12 +103,13 @@ node.synced と health_summary を日本語で教えてください。
 接続できたら、指示書と定期実行を設定する。指示書（AGENT.md）は貼らない。エージェントが毎回 `ops_get_instructions` でサーバーから読む：
 
 ```
-lnops を使うときは、毎回（定期実行でも会話でも）最初に ops_get_instructions を呼び、
-返ってきた AGENT.md に従ってください。GitHub など、ほかの場所の AGENT.md は使わないでください。
+lnops を使うときは、毎回最初に ops_get_instructions を呼び、返ってきた AGENT.md に従ってください。
+定期実行では job を付けて（daily なら ops_get_instructions(job="daily")）、私との会話では job なしで呼んでください。
+GitHub など、ほかの場所の AGENT.md は使わないでください。
 
 定期実行を2つ作ってください。
-1. 毎日 03:30（日本時間）: lnops の daily ジョブ。ops_get_instructions のあと、AGENT.md の手順どおり ops_get_briefing(job="daily") から ops_end_run まで。
-2. 毎週日曜 04:30（日本時間）: lnops の weekly ジョブ。同じく ops_get_instructions、ops_get_briefing(job="weekly") から ops_end_run まで。
+1. 毎日 03:30（日本時間）: lnops の daily ジョブ。ops_get_instructions(job="daily") のあと、AGENT.md の手順どおり ops_get_briefing(job="daily") から ops_end_run まで。
+2. 毎週日曜 04:30（日本時間）: lnops の weekly ジョブ。同じく ops_get_instructions(job="weekly")、ops_get_briefing(job="weekly") から ops_end_run まで。
 どちらも結果を私に日本語で3行以内で知らせてください。ノードのデータは Muse の記憶に保存しないでください。
 ```
 
