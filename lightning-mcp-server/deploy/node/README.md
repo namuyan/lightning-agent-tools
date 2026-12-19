@@ -5,7 +5,7 @@
 
 ## lnopsctl
 
-システムのユニットとユーザーのユニット（`--user`）、タイマー、docker compose のサービス、charge-lnd の cron をまとめて表示する。どちらのスコープにあるかは自動で判断するので、`--user` を付け忘れることがない。
+システムのユニットとユーザーのユニット（`--user`）、タイマー、docker のコンテナ（compose 以外も）、charge-lnd の cron をまとめて表示する。どちらのスコープにあるかは自動で判断するので、`--user` を付け忘れることがない。
 
 ```bash
 lnopsctl                       # 一覧（ユニット、タイマーの前回・次回、コンテナ、cron、lnd の同期）
@@ -13,12 +13,12 @@ lnopsctl logs lnd              # lnd のログ（journalctl --user -u lnd.servic
 lnopsctl logs lnd -f           # 追いかけ表示
 lnopsctl logs watchdog -f      # 見張り役
 lnopsctl logs scb-check        # SCB の日次チェック
-lnopsctl logs collect -f       # docker compose のサービス
+lnopsctl logs collect -f       # コンテナ（compose のサービス名かコンテナ名）
 lnopsctl restart notify        # 1つだけ再起動（lnd と bitcoind は yes の入力が必要）
 lnopsctl maintenance on|off    # 計画停止の印（見張り役が動かず、稼働率からも除外）
 ```
 
-表示する名前のパターンや docker compose の場所は `/opt/lnops/node/ctl.env` で変えられる（`UNIT_PATTERNS`、`COMPOSE_DIR`、`CRON_PATTERN`）。
+表示するユニットの名前のパターンは `/opt/lnops/node/ctl.env` で変えられる（`UNIT_PATTERNS`、`CRON_PATTERN`）。
 
 ## lnd watchdog（同期停止の自動検知と復旧）
 

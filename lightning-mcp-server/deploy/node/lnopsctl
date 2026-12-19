@@ -1,7 +1,7 @@
 #!/bin/sh
 # lnopsctl: one view of everything that keeps the node running, like
 # `docker compose ps`, across system units, --user units, timers, docker
-# compose services and the charge-lnd cron job.
+# containers and the charge-lnd cron job.
 #
 #   lnopsctl [status]            table of units, timers, containers, cron, node sync
 #   lnopsctl logs NAME [-f]      logs of one unit/container (picks system/--user itself)
@@ -9,7 +9,7 @@
 #   lnopsctl maintenance on|off  planned stop marker (watchdog and uptime ignore it)
 #
 # NAME: a unit name (lnd, lnd.service, lnops-scb.path, ...) or a short name:
-#   watchdog, scb, scb-check, or a compose service (collect, execute, quotes, notify, mcp).
+#   watchdog, scb, scb-check, or a container / compose service (collect, notify, lndg, ...).
 #
 # Config (optional): /opt/lnops/node/ctl.env
 set -eu
@@ -20,7 +20,6 @@ CONF=${LNOPSCTL_CONF:-/opt/lnops/node/ctl.env}
 
 # Unit name patterns to show (both system and --user scope).
 UNIT_PATTERNS=${UNIT_PATTERNS:-"bitcoin* lnd* lndg* loop* tor.service tor@* lnops-* docker.service alby* nostr*"}
-COMPOSE_DIR=${COMPOSE_DIR:-$HOME/lightning-agent-tools/lightning-mcp-server/deploy/docker}
 LND_DIR=${LND_DIR:-$HOME/.lnd}
 LND_NETWORK=${LND_NETWORK:-mainnet}
 MACAROON=${MACAROON:-$LND_DIR/data/chain/bitcoin/$LND_NETWORK/readonly.macaroon}
@@ -64,10 +63,10 @@ resolve() {
     scb) n=lnops-scb.service ;;
     scb-check) n=lnops-scb-check.service ;;
   esac
-  if [ -f "$COMPOSE_DIR/compose.yaml" ] || [ -f "$COMPOSE_DIR/docker-compose.yml" ] || [ -f "$COMPOSE_DIR/compose.yml" ]; then
-    if (cd "$COMPOSE_DIR" && docker compose config --services 2>/dev/null) | grep -qx "$n"; then
-      echo "compose $n"; return 0
-    fi
+  if command -v docker >/dev/null 2>&1; then
+    c=$(docker ps -a --filter "label=com.docker.compose.service=$n" --format '{{.Names}}' 2>/dev/null | head -n1)
+    [ -n "$c" ] || c=$(docker ps -a --filter "name=^${n}\$" --format '{{.Names}}' 2>/dev/null | head -n1)
+    if [ -n "$c" ]; then echo "docker $c"; return 0; fi
   fi
   case "$n" in *.*) ;; *) n=$n.service ;; esac
   for scope in user system; do
@@ -80,24 +79,43 @@ resolve() {
 
 status() {
   printf '%s%-7s %-34s %-10s %-10s %-12s %-12s %s%s\n' "$B" SCOPE UNIT ACTIVE SUB SINCE/LAST NEXT ENABLED "$N"
-  list_units | while read -r scope unit; do
-    props=$(sc "$scope" show -p ActiveState -p SubState -p UnitFileState \
-      -p ActiveEnterTimestamp -p LastTriggerUSec -p NextElapseUSecRealtime -p Result "$unit" 2>/dev/null)
+  units=$(list_units)
+  printf '%s\n' "$units" | while read -r scope unit; do
+    [ -n "$unit" ] || continue
+    props=$(sc "$scope" show -p LoadState -p ActiveState -p SubState -p UnitFileState \
+      -p ActiveEnterTimestamp -p LastTriggerUSec -p Result "$unit" 2>/dev/null)
     get() { printf '%s\n' "$props" | sed -n "s/^$1=//p"; }
-    act=$(get ActiveState); sub=$(get SubState); en=$(get UnitFileState)
+    # a unit that is only referenced (e.g. After=lnd.service in the other scope)
+    [ "$(get LoadState)" = loaded ] || continue
+    act=$(get ActiveState); sub=$(get SubState); en=$(get UnitFileState); res=$(get Result)
     case "$unit" in
-      *.timer) last=$(short_ts "$(get LastTriggerUSec)"); next=$(short_ts "$(get NextElapseUSecRealtime)") ;;
-      *) last=$(short_ts "$(get ActiveEnterTimestamp)"); next= ;;
+      *.service)
+        # the service behind a timer/path is shown on the timer/path row
+        base=${unit%.service}
+        if printf '%s\n' "$units" | grep -Eq "^$scope $base\.(timer|path)\$" && [ "$act" != failed ]; then continue; fi ;;
     esac
-    res=$(get Result)
-    [ -n "$res" ] && [ "$res" != success ] && sub="$sub($res)"
+    next=
+    case "$unit" in
+      *.timer|*.path)
+        [ "$unit" = "${unit%.timer}" ] || next=$(sc "$scope" list-timers --all --no-legend --no-pager "$unit" 2>/dev/null |
+          awk '{print $1" "$2" "$3}' | head -n1)
+        next=$(short_ts "$next")
+        svc=${unit%.*}.service
+        sp=$(sc "$scope" show -p Result -p ExecMainExitTimestamp "$svc" 2>/dev/null)
+        res=$(printf '%s\n' "$sp" | sed -n 's/^Result=//p')
+        last=$(short_ts "$(printf '%s\n' "$sp" | sed -n 's/^ExecMainExitTimestamp=//p')")
+        [ -n "$last" ] || last=$(short_ts "$(get LastTriggerUSec)") ;;
+      *) last=$(short_ts "$(get ActiveEnterTimestamp)") ;;
+    esac
+    [ -n "$res" ] && [ "$res" != success ] && sub="failed($res)"
     printf '%-7s %-34s %s %s %-12s %-12s %s\n' "$scope" "$unit" \
       "$(color_state "$act" 10)" "$(color_state "$sub" 10)" "${last:--}" "${next:--}" "${en:--}"
   done
 
-  if command -v docker >/dev/null 2>&1 && [ -d "$COMPOSE_DIR" ]; then
-    printf '\n%sdocker compose (%s)%s\n' "$B" "$COMPOSE_DIR" "$N"
-    (cd "$COMPOSE_DIR" && docker compose ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}' 2>&1) || true
+  if command -v docker >/dev/null 2>&1; then
+    printf '\n%sdocker%s\n' "$B" "$N"
+    docker ps -a --format 'table {{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.project"}}' 2>&1 |
+      sed '1s/project$/compose/' || true
   fi
 
   printf '\n%scron%s\n' "$B" "$N"
@@ -123,9 +141,8 @@ logs() {
   [ $# -ge 1 ] || { echo "usage: lnopsctl logs NAME [-f]" >&2; exit 2; }
   r=$(resolve "$1") || exit 1
   scope=${r%% *}; unit=${r#* }; follow=${2:-}
-  if [ "$scope" = compose ]; then
-    cd "$COMPOSE_DIR"
-    if [ "$follow" = -f ]; then exec docker compose logs -f --since 10m "$unit"; else exec docker compose logs --tail 100 "$unit"; fi
+  if [ "$scope" = docker ]; then
+    if [ "$follow" = -f ]; then exec docker logs -f --since 10m "$unit"; else exec docker logs --tail 100 "$unit"; fi
   fi
   flag=; [ "$scope" = user ] && flag=--user
   # a timer's work is logged by its service
@@ -141,8 +158,8 @@ restart() {
       printf 'Restart %s (%s)? Channels go offline until it is back. Type yes: ' "$unit" "$scope"
       read -r ans; [ "$ans" = yes ] || { echo "cancelled"; exit 1; } ;;
   esac
-  if [ "$scope" = compose ]; then
-    cd "$COMPOSE_DIR" && docker compose restart "$unit"
+  if [ "$scope" = docker ]; then
+    docker restart "$unit"
   else
     sc "$scope" restart "$unit"
   fi
