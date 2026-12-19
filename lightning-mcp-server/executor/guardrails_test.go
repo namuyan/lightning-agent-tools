@@ -67,3 +67,37 @@ func TestEvaluate(t *testing.T) {
 		t.Fatal("open_channel must never be automatic")
 	}
 }
+
+// Absolute vs guide limits (IMPL 17.4/17.5).
+func TestStaleAndAdvisory(t *testing.T) {
+	g := DefaultGuardrails()
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	cur := CurrentPolicy{Known: true, ChannelPoint: "ab:0", CapacitySat: 1_000_000,
+		FeePPM: 6000, MaxHTLCMsat: 990_000_000, TimeLockDelta: 80}
+
+	// Made when the fee was 3700; it is 6000 now: never applied, even approved.
+	p := prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 4625.0})
+	p.Current = map[string]any{"fee_ppm": 3700.0, "base_fee_msat": 0.0}
+	for _, adv := range []bool{false, true} {
+		d, _ := g.EvaluateRisk(p, EvalContext{Now: now, Cur: cur, Advisory: adv})
+		if d.Verdict != VerdictReject || !strings.Contains(d.Reason, "stale proposal") {
+			t.Fatalf("advisory=%v: %v", adv, d)
+		}
+	}
+
+	// 6000 -> 3611 (39.8%): rejected automatically, yellow when advisory.
+	p = prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 3611.0})
+	p.Current = map[string]any{"fee_ppm": 6000.0}
+	if d, _ := g.EvaluateRisk(p, EvalContext{Now: now, Cur: cur}); d.Verdict != VerdictReject {
+		t.Fatalf("auto: %v", d)
+	}
+	d, r := g.EvaluateRisk(p, EvalContext{Now: now, Cur: cur, Advisory: true})
+	if d.Verdict != VerdictApproval || r.Level != ops.RiskYellow {
+		t.Fatalf("advisory: %v %+v", d, r)
+	}
+	// Absolute limits still hold with advisory.
+	p = prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 7000.0})
+	if d, _ := g.EvaluateRisk(p, EvalContext{Now: now, Cur: cur, Advisory: true}); d.Verdict != VerdictReject {
+		t.Fatalf("over max with advisory: %v", d)
+	}
+}

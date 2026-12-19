@@ -573,6 +573,15 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		if sp.Decision != ops.DecisionSkip && !contains(allowed, c.Type) {
 			return fail("action %q is not allowed now (allowed: %s); use decision \"skip\"", c.Type, strings.Join(allowed, ", "))
 		}
+		if sp.Decision != ops.DecisionSkip && isPolicyType(c.Type) {
+			if lp, ok := s.cfg.Store.LatestPolicy(c.ChanID, "local"); ok {
+				if st := ops.StaleFields(c.Current, map[string]int64{"fee_ppm": lp.FeePPM,
+					"base_fee_msat": lp.BaseFeeMsat, "inbound_fee_ppm": lp.InboundFeePPM}); len(st) > 0 {
+					return fail("candidate %s is stale: %s. The policy changed after the candidates were made: use decision \"skip\" (new candidates come with the next daily calculation)",
+						c.ID, strings.Join(st, "; "))
+				}
+			}
+		}
 		id := s.nextID(now, c.Type)
 		p, err = ops.ExpandShort(sp, c, id, runID, now)
 		if err != nil {
@@ -624,6 +633,24 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		p.RequireApproval = true
 		warnings = append(warnings, "this endpoint queues every proposal for the owner's approval on Telegram; it is not applied until approved")
 	}
+	var risk *ops.Risk
+	if p.Decision != ops.DecisionSkip && isPolicyType(p.Type) && p.Target.ChanID != "" {
+		if lp, ok := s.cfg.Store.LatestPolicy(p.Target.ChanID, "local"); ok {
+			var last time.Time
+			if ts, ok := s.cfg.Store.LastPolicyChange(p.Target.ChanID, false); ok {
+				last = time.Unix(ts, 0)
+			}
+			r := ops.PolicyRisk(p.Type, p.Action, lp.FeePPM, lp.InboundFeePPM, last, now, s.cfg.Limits)
+			risk = &r
+			if r.Exceeded() {
+				if s.cfg.RequireApproval {
+					warnings = append(warnings, "beyond guide limits ("+r.Text()+"): the owner sees this as risk "+r.Level+"; make it smaller if you can")
+				} else {
+					warnings = append(warnings, "beyond guide limits ("+r.Text()+"): the Executor will reject it unless the owner approves it")
+				}
+			}
+		}
+	}
 	if _, err := s.cfg.Queue.SubmitProposal(p); err != nil {
 		return fail("could not queue proposal: %v", err)
 	}
@@ -634,8 +661,12 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 	return okJSON(map[string]any{
 		"status": "accepted_for_review", "id": p.ID, "type": p.Type,
 		"decision": p.Decision, "action": p.Action, "proposals_left": left,
-		"warnings": warnings,
+		"warnings": warnings, "risk": risk,
 	})
+}
+
+func isPolicyType(t string) bool {
+	return t == ops.ActionFeeUpdate || t == ops.ActionInboundFeeUpdate || t == ops.ActionMaxHTLCUpdate
 }
 
 func (s *Service) nextID(now time.Time, typ string) string {

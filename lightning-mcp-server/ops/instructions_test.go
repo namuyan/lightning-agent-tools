@@ -39,14 +39,14 @@ func TestApprovalTextJA(t *testing.T) {
 		Action: map[string]any{"fee_ppm": float64(2800)}, Current: map[string]any{"fee_ppm": float64(3500)},
 		Rationale: "ratio 0.03, 14 forwards", ReviewAfter: "2026-12-26",
 		Prediction: &Prediction{Metric: "local_ratio", Op: PredAtLeast, Value: 0.02, ByDays: 7, Confidence: "medium"}}
-	s := ApprovalTextJA(p, "within guardrails")
+	s := ApprovalTextJA(p, "within guardrails", nil)
 	for _, want := range []string{"手数料の変更", "20261219-fee-0002", "fee_ppm: 3500 → 2800", "エージェントの説明（英語）", "ratio 0.03", "7日以内に local_ratio が 0.02 以上（確信度：中）", "見直し: 2026-12-26"} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("missing %q in:\n%s", want, s)
 		}
 	}
 	p.SummaryJA = "残高が3%まで減ったので手数料を下げずに様子を見る案です。"
-	if s := ApprovalTextJA(p, ""); !strings.Contains(s, "エージェントの説明:\n残高が3%") || strings.Contains(s, "ratio 0.03") {
+	if s := ApprovalTextJA(p, "", nil); !strings.Contains(s, "エージェントの説明:\n残高が3%") || strings.Contains(s, "ratio 0.03") {
 		t.Fatalf("summary_ja must replace the English rationale:\n%s", s)
 	}
 }

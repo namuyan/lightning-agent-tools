@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops"
@@ -29,6 +30,12 @@ type EvalContext struct {
 	Experiment         *ops.Experiment // the experiment named by exp_id, if it exists
 	RunningExperiments int
 	ChanHasExperiment  bool
+
+	// Advisory turns the guide limits (fee step, minimum interval) into
+	// warnings: set for proposals the owner must approve anyway, and when
+	// the owner approves. The result then carries a risk level instead of a
+	// rejection. Absolute limits are unaffected.
+	Advisory bool
 }
 
 // Evaluate is the policy-only shorthand used by older callers and tests.
@@ -82,26 +89,35 @@ func reject(format string, a ...any) Decision {
 // types (also those that need approval), so the human only ever sees
 // proposals that are inside the limits.
 func (g Guardrails) EvaluateCtx(p ops.Proposal, ec EvalContext) Decision {
+	d, _ := g.EvaluateRisk(p, ec)
+	return d
+}
+
+// EvaluateRisk is EvaluateCtx that also returns the risk level (how far the
+// proposal goes beyond the guide limits). Without ec.Advisory, exceeding a
+// guide limit is a rejection; with it, the proposal needs approval.
+func (g Guardrails) EvaluateRisk(p ops.Proposal, ec EvalContext) (Decision, ops.Risk) {
+	risk := ops.Risk{Level: ops.RiskGreen}
 	if p.Decision == ops.DecisionSkip {
-		return Decision{VerdictSkip, "agent skipped the candidate"}
+		return Decision{VerdictSkip, "agent skipped the candidate"}, risk
 	}
 	if err := ops.ValidateFull(p); err != nil {
-		return reject("schema: %s", err)
+		return reject("schema: %s", err), risk
 	}
 	if !has(g.ApprovalActions, p.Type) && !has(g.AutoActions, p.Type) {
-		return reject("type %s is not enabled", p.Type)
+		return reject("type %s is not enabled", p.Type), risk
 	}
 	if ec.FromABGroup == "A" {
-		return reject("from_chan is in control group A (LNDg Auto-Fees); do not move its liquidity")
+		return reject("from_chan is in control group A (LNDg Auto-Fees); do not move its liquidity"), risk
 	}
 	if ec.ABGroup == "A" && p.Type != ops.ActionExperimentStop && p.Type != ops.ActionCloseChannel {
-		return reject("channel %s is in control group A (LNDg Auto-Fees); leave it alone", ChanOf(p))
+		return reject("channel %s is in control group A (LNDg Auto-Fees); leave it alone", ChanOf(p)), risk
 	}
 
 	var d Decision
 	switch {
 	case IsPolicyAction(p.Type):
-		d = g.evalPolicy(p, ec)
+		d = g.evalPolicy(p, ec, &risk)
 	case p.Type == ops.ActionRebalance:
 		d = g.evalRebalance(p, ec)
 	case p.Type == ops.ActionLoopOut || p.Type == ops.ActionLoopIn:
@@ -115,27 +131,30 @@ func (g Guardrails) EvaluateCtx(p ops.Proposal, ec EvalContext) Decision {
 	case p.Type == ops.ActionExperimentStop:
 		d = g.evalExpStop(p, ec)
 	default:
-		return reject("no executor for %s", p.Type)
+		return reject("no executor for %s", p.Type), risk
 	}
 	if d.Verdict == VerdictReject {
-		return d
+		return d, risk
+	}
+	if risk.Exceeded() {
+		return Decision{VerdictApproval, "within absolute limits; beyond guide limits, needs human approval (" + risk.Text() + ")"}, risk
 	}
 	if has(g.ApprovalActions, p.Type) {
-		return Decision{VerdictApproval, "within guardrails; type requires human approval"}
+		return Decision{VerdictApproval, "within guardrails; type requires human approval"}, risk
 	}
-	return Decision{VerdictAuto, "within guardrails"}
+	return Decision{VerdictAuto, "within guardrails"}, risk
 }
 
-func (g Guardrails) evalPolicy(p ops.Proposal, ec EvalContext) Decision {
+func (g Guardrails) evalPolicy(p ops.Proposal, ec EvalContext, risk *ops.Risk) Decision {
 	cur := ec.Cur
 	if !cur.Known {
 		return reject("current policy unknown")
 	}
-	if !ec.LastChange.IsZero() {
-		min := time.Duration(g.Limits.MinChangeHours) * time.Hour
-		if since := ec.Now.Sub(ec.LastChange); since < min {
-			return reject("policy changed %.1f h ago; minimum interval is %d h", since.Hours(), g.Limits.MinChangeHours)
-		}
+	// Absolute: a proposal made from values that are no longer true is not
+	// applied (it could even move the fee the wrong way).
+	if stale := ops.StaleFields(p.Current, map[string]int64{"fee_ppm": cur.FeePPM,
+		"base_fee_msat": cur.BaseFeeMsat, "inbound_fee_ppm": cur.InboundFeePPM}); len(stale) > 0 {
+		return reject("stale proposal: %s; the policy changed after the proposal was made", strings.Join(stale, "; "))
 	}
 	l := g.Limits
 	switch p.Type {
@@ -152,14 +171,6 @@ func (g Guardrails) evalPolicy(p ops.Proposal, ec EvalContext) Decision {
 		}
 		if fee == cur.FeePPM {
 			return reject("fee_ppm equals the current value")
-		}
-		if cur.FeePPM > 0 {
-			step := math.Abs(float64(fee-cur.FeePPM)) / float64(cur.FeePPM) * 100
-			if step > float64(l.FeeStepMaxPct)+1e-9 {
-				return reject("fee step %.1f%% exceeds %d%% (current %d ppm)", step, l.FeeStepMaxPct, cur.FeePPM)
-			}
-		} else if fee > l.FeeStepFromZeroPPM {
-			return reject("from 0 ppm the first step may be at most %d ppm", l.FeeStepFromZeroPPM)
 		}
 		if base, ok, err := num(p.Action, "base_fee_msat"); ok {
 			if err != nil || base < 0 || base > g.MaxBaseFeeMsat {
@@ -180,9 +191,6 @@ func (g Guardrails) evalPolicy(p ops.Proposal, ec EvalContext) Decision {
 		if v == cur.InboundFeePPM {
 			return reject("inbound_fee_ppm equals the current value")
 		}
-		if d := v - cur.InboundFeePPM; d < -2*l.InboundStepPPM || d > 2*l.InboundStepPPM {
-			return reject("inbound step %d ppm exceeds %d ppm", d, 2*l.InboundStepPPM)
-		}
 	case ops.ActionMaxHTLCUpdate:
 		if err := onlyKeys(p.Action, "max_htlc_msat"); err != nil {
 			return reject("%s", err)
@@ -196,6 +204,11 @@ func (g Guardrails) evalPolicy(p ops.Proposal, ec EvalContext) Decision {
 		if float64(v) < lo || float64(v) > hi {
 			return reject("max_htlc_msat %d outside %.0f%%-%.0f%% of capacity", v, g.MaxHTLCMinPct, g.MaxHTLCMaxPct)
 		}
+	}
+	// Guide limits: fee step and minimum interval.
+	*risk = ops.PolicyRisk(p.Type, p.Action, cur.FeePPM, cur.InboundFeePPM, ec.LastChange, ec.Now, l)
+	if risk.Exceeded() && !ec.Advisory {
+		return reject("%s", risk.First())
 	}
 	return Decision{VerdictAuto, ""}
 }

@@ -77,9 +77,12 @@ func PredictionJA(pr *Prediction) string {
 // ApprovalTextJA is the Telegram message for a proposal waiting for
 // approval. The agent's summary is untrusted text: it is sent as plain
 // text and labelled as the agent's.
-func ApprovalTextJA(p Proposal, reason string) string {
+func ApprovalTextJA(p Proposal, reason string, risk *Risk) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s の提案\nID: %s\n", ActionLabelJA(p.Type), p.ID)
+	if risk != nil {
+		b.WriteString(risk.LineJA() + "\n")
+	}
 	if p.Target.ChanID != "" {
 		fmt.Fprintf(&b, "チャネル: %s\n", p.Target.ChanID)
 	}

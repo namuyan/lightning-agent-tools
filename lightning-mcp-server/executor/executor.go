@@ -86,11 +86,11 @@ func (e *Executor) notify(severity, subject, details string) {
 
 // notifyApproval writes the "approval needed" flag (Japanese text). The
 // proposal id lets the notifier offer approve/reject buttons on Telegram.
-func (e *Executor) notifyApproval(p ops.Proposal, reason string) {
+func (e *Executor) notifyApproval(p ops.Proposal, reason string, risk ops.Risk) {
 	if e.Flags == nil {
 		return
 	}
-	details := ops.ApprovalTextJA(p, reason) +
+	details := ops.ApprovalTextJA(p, reason, &risk) +
 		"\n\nボタンが使えないとき: /approve " + p.ID + "　/reject " + p.ID + " <理由>" +
 		"\n（サーバーで: lnops execute approve " + p.ID + "）"
 	if _, err := e.Flags.SaveFlag(ops.Flag{TS: e.now().UTC(), Subject: "承認待ち: " + ops.ActionLabelJA(p.Type) + " " + p.ID,
@@ -244,7 +244,8 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 		*execErrors++
 		return "error"
 	}
-	d := e.G.EvaluateCtx(p, ec)
+	ec.Advisory = p.RequireApproval
+	d, risk := e.G.EvaluateRisk(p, ec)
 	if d.Verdict == VerdictAuto && p.RequireApproval {
 		d = Decision{VerdictApproval, "remote agent: every proposal needs human approval (" + d.Reason + ")"}
 	}
@@ -261,8 +262,8 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 			e.ledger(p, "error", "could not queue for approval", err.Error(), 0, 0)
 			return "error"
 		}
-		e.ledger(p, "pending_approval", d.Reason, describe(p), 0, 0)
-		e.notifyApproval(p, d.Reason)
+		e.ledger(p, "pending_approval", d.Reason, describe(p)+" | "+risk.Text(), 0, 0)
+		e.notifyApproval(p, d.Reason, risk)
 		return "pending_approval"
 	}
 	return e.apply(ctx, p, ec, execErrors)
@@ -493,7 +494,9 @@ func (e *Executor) Approve(ctx context.Context, id string) (string, error) {
 	g := e.G
 	g.ApprovalActions = nil
 	g.AutoActions = []string{p.Type}
-	if d := g.EvaluateCtx(p, ec); d.Verdict != VerdictAuto {
+	// The owner approves: guide limits are warnings, absolute limits hold.
+	ec.Advisory = true
+	if d, _ := g.EvaluateRisk(p, ec); d.Verdict != VerdictAuto && d.Verdict != VerdictApproval {
 		return "", fmt.Errorf("approval refused by guardrails (state changed since queued): %s", d.Reason)
 	}
 	var n int
