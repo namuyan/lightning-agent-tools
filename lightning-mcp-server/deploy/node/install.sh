@@ -15,6 +15,9 @@ units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0750 "$bin"
 install -m 0755 "$here/lnd-watchdog.sh" "$bin/lnd-watchdog.sh"
+install -m 0755 "$here/lnopsctl" "$bin/lnopsctl"
+sudo ln -sf "$bin/lnopsctl" /usr/local/bin/lnopsctl
+echo "installed /usr/local/bin/lnopsctl -> $bin/lnopsctl"
 if [ ! -e "$bin/watchdog.env" ]; then
   sed "s#/home/USER/.lnd#$LND_DIR#" "$here/watchdog.env.example" > "$bin/watchdog.env"
   chmod 0600 "$bin/watchdog.env"

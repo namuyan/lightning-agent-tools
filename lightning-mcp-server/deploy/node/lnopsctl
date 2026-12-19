@@ -1,0 +1,168 @@
+#!/bin/sh
+# lnopsctl: one view of everything that keeps the node running, like
+# `docker compose ps`, across system units, --user units, timers, docker
+# compose services and the charge-lnd cron job.
+#
+#   lnopsctl [status]            table of units, timers, containers, cron, node sync
+#   lnopsctl logs NAME [-f]      logs of one unit/container (picks system/--user itself)
+#   lnopsctl restart NAME        restart one unit/container (asks first for lnd/bitcoind)
+#   lnopsctl maintenance on|off  planned stop marker (watchdog and uptime ignore it)
+#
+# NAME: a unit name (lnd, lnd.service, lnops-scb.path, ...) or a short name:
+#   watchdog, scb, scb-check, or a compose service (collect, execute, quotes, notify, mcp).
+#
+# Config (optional): /opt/lnops/node/ctl.env
+set -eu
+
+CONF=${LNOPSCTL_CONF:-/opt/lnops/node/ctl.env}
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+
+# Unit name patterns to show (both system and --user scope).
+UNIT_PATTERNS=${UNIT_PATTERNS:-"bitcoin* lnd* lndg* loop* tor.service tor@* lnops-* docker.service alby* nostr*"}
+COMPOSE_DIR=${COMPOSE_DIR:-$HOME/lightning-agent-tools/lightning-mcp-server/deploy/docker}
+LND_DIR=${LND_DIR:-$HOME/.lnd}
+LND_NETWORK=${LND_NETWORK:-mainnet}
+MACAROON=${MACAROON:-$LND_DIR/data/chain/bitcoin/$LND_NETWORK/readonly.macaroon}
+MAINTENANCE_FILE=${MAINTENANCE_FILE:-/opt/lnops/control/MAINTENANCE}
+HALT_FILE=${HALT_FILE:-/opt/lnops/control/HALT}
+CRON_PATTERN=${CRON_PATTERN:-charge-lnd}
+
+if [ -t 1 ]; then G=$(printf '\033[32m'); R=$(printf '\033[31m'); Y=$(printf '\033[33m'); B=$(printf '\033[1m'); N=$(printf '\033[0m')
+else G=; R=; Y=; B=; N=; fi
+
+sc() { # scope, args...
+  if [ "$1" = user ]; then shift; systemctl --user "$@"; else shift; systemctl "$@"; fi
+}
+short_ts() { # "Sat 2026-12-19 01:05:01 JST" -> "12-19 01:05"
+  printf '%s' "$1" | sed -n 's/^[A-Za-z]* [0-9]*-\([0-9]*-[0-9]*\) \([0-9]*:[0-9]*\).*/\1 \2/p'
+}
+color_state() { # state, width
+  case "$1" in
+    active|running|waiting|listening|exited) c=$G ;;
+    failed|dead|failed\(*) c=$R ;;
+    *) c=$Y ;;
+  esac
+  printf "%s%-${2}s%s" "$c" "$1" "$N"
+}
+
+# list_units: "scope unit" lines for loaded units matching the patterns.
+list_units() {
+  for scope in system user; do
+    # shellcheck disable=SC2086
+    sc "$scope" list-units --all --plain --no-legend --no-pager \
+      --type=service,timer,path,socket $UNIT_PATTERNS 2>/dev/null |
+      awk -v s="$scope" '{print s, $1}'
+  done | sort -u -k2,2 -k1,1
+}
+
+# resolve NAME -> "scope unit" (unit may be a compose service: "compose svc")
+resolve() {
+  n=$1
+  case "$n" in
+    watchdog) n=lnops-lnd-watchdog.service ;;
+    scb) n=lnops-scb.service ;;
+    scb-check) n=lnops-scb-check.service ;;
+  esac
+  if [ -f "$COMPOSE_DIR/compose.yaml" ] || [ -f "$COMPOSE_DIR/docker-compose.yml" ] || [ -f "$COMPOSE_DIR/compose.yml" ]; then
+    if (cd "$COMPOSE_DIR" && docker compose config --services 2>/dev/null) | grep -qx "$n"; then
+      echo "compose $n"; return 0
+    fi
+  fi
+  case "$n" in *.*) ;; *) n=$n.service ;; esac
+  for scope in user system; do
+    if [ "$(sc "$scope" show -p LoadState --value "$n" 2>/dev/null)" = loaded ]; then
+      echo "$scope $n"; return 0
+    fi
+  done
+  echo "unknown unit or service: $1" >&2; return 1
+}
+
+status() {
+  printf '%s%-7s %-34s %-10s %-10s %-12s %-12s %s%s\n' "$B" SCOPE UNIT ACTIVE SUB SINCE/LAST NEXT ENABLED "$N"
+  list_units | while read -r scope unit; do
+    props=$(sc "$scope" show -p ActiveState -p SubState -p UnitFileState \
+      -p ActiveEnterTimestamp -p LastTriggerUSec -p NextElapseUSecRealtime -p Result "$unit" 2>/dev/null)
+    get() { printf '%s\n' "$props" | sed -n "s/^$1=//p"; }
+    act=$(get ActiveState); sub=$(get SubState); en=$(get UnitFileState)
+    case "$unit" in
+      *.timer) last=$(short_ts "$(get LastTriggerUSec)"); next=$(short_ts "$(get NextElapseUSecRealtime)") ;;
+      *) last=$(short_ts "$(get ActiveEnterTimestamp)"); next= ;;
+    esac
+    res=$(get Result)
+    [ -n "$res" ] && [ "$res" != success ] && sub="$sub($res)"
+    printf '%-7s %-34s %s %s %-12s %-12s %s\n' "$scope" "$unit" \
+      "$(color_state "$act" 10)" "$(color_state "$sub" 10)" "${last:--}" "${next:--}" "${en:--}"
+  done
+
+  if command -v docker >/dev/null 2>&1 && [ -d "$COMPOSE_DIR" ]; then
+    printf '\n%sdocker compose (%s)%s\n' "$B" "$COMPOSE_DIR" "$N"
+    (cd "$COMPOSE_DIR" && docker compose ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}' 2>&1) || true
+  fi
+
+  printf '\n%scron%s\n' "$B" "$N"
+  crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -E "$CRON_PATTERN" || echo "  (no cron line matching '$CRON_PATTERN')"
+
+  printf '\n%snode%s\n' "$B" "$N"
+  if gi=$(timeout 20 lncli --lnddir="$LND_DIR" --network="$LND_NETWORK" --macaroonpath="$MACAROON" getinfo 2>/dev/null); then
+    v() { printf '%s\n' "$gi" | sed -n "s/^[[:space:]]*\"$1\":[[:space:]]*\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}[[:space:]]*$/\1/p" | head -n1; }
+    bh=$(timeout 20 bitcoin-cli getblockcount 2>/dev/null || echo "?")
+    sync=$(v synced_to_chain)
+    [ "$sync" = true ] && sync="${G}true${N}" || sync="${R}${sync}${N}"
+    printf '  lnd height %s / bitcoind %s   synced_to_chain %s   peers %s   active channels %s\n' \
+      "$(v block_height)" "$bh" "$sync" "$(v num_peers)" "$(v num_active_channels)"
+  else
+    printf '  %slncli getinfo failed%s (lnd down or wallet locked?)\n' "$R" "$N"
+  fi
+  [ -e "$MAINTENANCE_FILE" ] && printf '  %sMAINTENANCE is on%s (%s)\n' "$Y" "$N" "$MAINTENANCE_FILE"
+  [ -e "$HALT_FILE" ] && printf '  %sHALT is on%s (%s): automatic execution stopped\n' "$Y" "$N" "$HALT_FILE"
+  return 0
+}
+
+logs() {
+  [ $# -ge 1 ] || { echo "usage: lnopsctl logs NAME [-f]" >&2; exit 2; }
+  r=$(resolve "$1") || exit 1
+  scope=${r%% *}; unit=${r#* }; follow=${2:-}
+  if [ "$scope" = compose ]; then
+    cd "$COMPOSE_DIR"
+    if [ "$follow" = -f ]; then exec docker compose logs -f --since 10m "$unit"; else exec docker compose logs --tail 100 "$unit"; fi
+  fi
+  flag=; [ "$scope" = user ] && flag=--user
+  # a timer's work is logged by its service
+  case "$unit" in *.timer|*.path) unit=${unit%.*}.service ;; esac
+  if [ "$follow" = -f ]; then exec journalctl $flag -u "$unit" -f; else exec journalctl $flag -u "$unit" -n 100 --no-pager; fi
+}
+
+restart() {
+  [ $# -ge 1 ] || { echo "usage: lnopsctl restart NAME" >&2; exit 2; }
+  r=$(resolve "$1") || exit 1; scope=${r%% *}; unit=${r#* }
+  case "$unit" in
+    lnd.service|bitcoind.service)
+      printf 'Restart %s (%s)? Channels go offline until it is back. Type yes: ' "$unit" "$scope"
+      read -r ans; [ "$ans" = yes ] || { echo "cancelled"; exit 1; } ;;
+  esac
+  if [ "$scope" = compose ]; then
+    cd "$COMPOSE_DIR" && docker compose restart "$unit"
+  else
+    sc "$scope" restart "$unit"
+  fi
+  echo "restarted $unit ($scope)"
+}
+
+maintenance() {
+  case "${1:-}" in
+    on) touch "$MAINTENANCE_FILE" && echo "MAINTENANCE on: watchdog idle, downtime counted as planned. Remember: lnopsctl maintenance off" ;;
+    off) rm -f "$MAINTENANCE_FILE" && echo "MAINTENANCE off" ;;
+    *) [ -e "$MAINTENANCE_FILE" ] && echo on || echo off ;;
+  esac
+}
+
+cmd=${1:-status}; [ $# -gt 0 ] && shift
+case "$cmd" in
+  status|ps) status ;;
+  logs|log) logs "$@" ;;
+  restart) restart "$@" ;;
+  maintenance|maint) maintenance "$@" ;;
+  -h|--help|help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "unknown command: $cmd (status|logs|restart|maintenance)" >&2; exit 2 ;;
+esac
