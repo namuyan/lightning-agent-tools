@@ -94,7 +94,7 @@ STEP 4  ops_end_run(run_id, summary, open_items) ← always last
 | `ops_query_view(view, filters, limit)` | Read a fixed data view (weekly only). Only views listed in `briefing.views` are allowed |
 | `ops_read_kb(path)` | Read a knowledge-base file (playbook, peer notes, experiment logs) |
 
-Live node tools (`node_*`) exist for verification only. Use them only if the briefing data looks wrong or stale.
+Live node tools (`node_*`), if you have them, exist for verification only. Use them only if the briefing data looks wrong or stale. The remote connector (Muse) does not offer them.
 
 ### 3.3 Tools that write
 
@@ -302,7 +302,7 @@ The next run (which will not remember you) reads this. Make it useful.
 - Short sentences. Numbers with units (`sat`, `ppm`, `%`, `days`).
 - Say what the data shows, then what you decided. Do not guess beyond the data.
 - If data is missing, say "data missing" instead of guessing.
-- Write in English.
+- Write in English. Chat with the owner is the exception: in Japanese (see 0.1).
 
 ---
 
