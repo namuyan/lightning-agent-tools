@@ -10,6 +10,7 @@ systemd ユニット（`deploy/systemd/`）の代わりに、docker compose で 
 | `execute` | ○（15分ごとに `execute run`） | 提案の検証と実行 | 限定マカロン、Loop |
 | `quotes` | ○（6時間ごとに `execute quotes`） | Loop の見積もりと実費の照合 | Loop のみ |
 | `notify` | ○ | Telegram 通知と承認コマンド | 限定マカロン、Loop、notify.yaml |
+| `feepolicy` | ○（01:00 / 09:00 / 17:00） | 承認された手数料の表から charge-lnd を実行（別イメージ `lnops-feepolicy:local`） | 限定マカロン |
 | `mcp` | ×（`agent` プロファイル） | エージェント用 MCP サーバー（stdio） | readonly.macaroon、ops.db は読み取りのみ |
 
 - ホスト側のユーザーは1つ（`/opt/lnops` の所有者）。全コンテナがこの UID で動く
@@ -52,6 +53,42 @@ docker compose exec notify lnops notify --config=/opt/lnops/notify/notify.yaml t
 docker compose exec collect sqlite3 -readonly /opt/lnops/data/ops.db \
   "select * from channel_health order by rowid desc limit 10;"
 ```
+
+## 手数料の表（charge-lnd）
+
+仕様は Project の `impl/IMPL_17_FEE_POLICY.md`。表が承認されるまで `feepolicy` は何もしない。
+
+初回の準備（限定マカロンに charge-lnd が使う読み取りの権限を足すため、作り直す）：
+
+```bash
+cd ~/lightning-agent-tools && git pull
+rm /opt/lnops/secrets/executor/executor.macaroon
+lightning-mcp-server/deploy/docker/setup-host.sh          # 新しい executor.perms で作り直す
+lightning-mcp-server/deploy/node/install.sh               # creds-sync 用の executor.perms も更新
+cd lightning-mcp-server/deploy/docker
+docker compose build && docker compose up -d
+```
+
+最初の表を出す（Telegram に承認待ちが届く）：
+
+```bash
+cp ../fee_policy.example.json /opt/lnops/config/fee_policy.draft.json   # 値を編集する
+docker compose exec execute lnops execute fee-policy propose /opt/lnops/config/fee_policy.draft.json
+docker compose exec execute lnops execute run       # 15分待たずに承認待ちへ
+```
+
+確認・手動実行：
+
+```bash
+docker compose exec feepolicy lnops execute fee-policy show     # 表、各チャネルの帯と試算、前回の実行
+docker compose exec feepolicy lnops execute fee-policy render   # 生成される charge.config
+docker compose exec feepolicy lnops execute fee-policy run      # 今すぐ1回（dry-run 中は報告だけ）
+docker compose logs --since 1h feepolicy
+```
+
+- 実行時刻は `.env` の `LNOPS_FEEPOLICY_AT=01:00,09:00,17:00`（変えたら `docker compose up -d`）
+- HALT・MAINTENANCE・LND の同期停止のときは見送る。dry-run 中は `charge-lnd --dry-run`
+- 変更したチャネルは ledger（`fpr-…`）と Telegram に出る。dry-run の報告は内容が変わったときだけ
 
 ## dry-run から本番へ
 
