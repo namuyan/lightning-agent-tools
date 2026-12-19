@@ -33,7 +33,9 @@ func TestClientAgainstFakeLoopd(t *testing.T) {
 		case "/v1/loop/swaps":
 			_, _ = w.Write([]byte(`{"swaps":[{"id":"abc123","type":"LOOP_OUT","state":"SUCCESS","amt":"500000",
 				"cost_server":"1250","cost_onchain":"400","cost_offchain":"55","last_update_time":"1797000000000000000",
-				"outgoing_chan_set":["956575116165120001"]}]}`))
+				"outgoing_chan_set":["956575116165120001"],"label":"lnops:x-1"},
+				{"id":"def456","type":"LOOP_IN","state":"SUCCESS","amt":"1000000","cost_server":"300",
+				"cost_onchain":"240","last_update_time":"1797000000000000000","last_hop":"Aqurq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur"}]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"message":"not found"}`))
@@ -69,8 +71,12 @@ func TestClientAgainstFakeLoopd(t *testing.T) {
 		t.Fatalf("request body: %v", gotOut)
 	}
 	sw, err := c.ListSwaps(ctx)
-	if err != nil || len(sw) != 1 || sw[0].CostSat != 1705 || sw[0].OutgoingChans[0] != "956575116165120001" {
+	if err != nil || len(sw) != 2 || sw[0].CostSat != 1705 || sw[0].OutgoingChans[0] != "956575116165120001" ||
+		sw[0].Label != "lnops:x-1" {
 		t.Fatalf("swaps: %+v %v", sw, err)
+	}
+	if sw[1].Type != "LOOP_IN" || sw[1].Label != "" || len(sw[1].LastHop) != 66 || sw[1].LastHop[:2] != "02" {
+		t.Fatalf("loop in swap: %+v", sw[1])
 	}
 	if _, err := c.QuoteIn(ctx, 1, ""); err == nil {
 		t.Fatal("404 must be an error")

@@ -117,17 +117,31 @@ func (c *Collector) RebalanceCosts(ctx context.Context) error {
 				first := h.Route.Hops[0]
 				// The rebalanced channel is the one the payment came back in on.
 				target := strconv.FormatUint(last.ChanId, 10)
-				err := c.Store.UpsertLiquidityCost(ops.LiquidityCost{
+				ts := h.ResolveTimeNs / 1e9
+				from := strconv.FormatUint(first.ChanId, 10)
+				// A rebalance into target right after lnops executed one is
+				// the agent's; anything else was run by the owner.
+				origin := ops.OriginOwner
+				if c.Store.AgentStartedRebalance(target, ts) {
+					origin = ops.OriginAgent
+				}
+				stored, err := c.Store.UpsertLiquidityCost(ops.LiquidityCost{
 					Ref:       fmt.Sprintf("rebalance:%s:%d", p.PaymentHash, h.AttemptId),
-					TS:        h.ResolveTimeNs / 1e9,
+					TS:        ts,
 					Kind:      "rebalance",
 					ChanID:    target,
 					AmountSat: h.Route.TotalAmtMsat/1000 - h.Route.TotalFeesMsat/1000,
 					CostSat:   (h.Route.TotalFeesMsat + 999) / 1000,
-					Detail:    fmt.Sprintf("from=%d to=%s", first.ChanId, target),
+					Detail:    fmt.Sprintf("from=%s to=%s", from, target),
+					Origin:    origin,
 				})
 				if err != nil {
 					return err
+				}
+				if stored == ops.OriginOwner {
+					if _, err := c.Store.VoidForOwnerAction([]string{from, target}, ts, "rebalance:"+p.PaymentHash); err != nil {
+						return err
+					}
 				}
 			}
 		}

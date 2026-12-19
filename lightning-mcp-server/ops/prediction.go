@@ -331,6 +331,30 @@ func (s *Store) metricValue(chanID string, m MetricDef, from, to int64) (float64
 	return math.Round(v.Float64*10000) / 10000, true
 }
 
+// VoidForOwnerAction voids the predictions that an action of the owner
+// (a Loop or rebalance that lnops did not start) makes unmeasurable: the
+// ones whose period contains ts, on the given channels (every channel when
+// chanIDs is empty). That includes predictions already graded, when the
+// action is recorded after grading. Predictions still waiting for approval
+// are kept: their baseline is taken later, after the action. It returns the
+// number voided; calling it again for the same action changes nothing.
+func (s *Store) VoidForOwnerAction(chanIDs []string, ts int64, ref string) (int64, error) {
+	q := `UPDATE predictions SET status=?, note=? WHERE status IN (?,?,?)
+		AND start_ts > 0 AND start_ts < ? AND due_ts > ?`
+	a := []any{PredVoid, "owner action during the period: " + ref, PredOpen, PredHit, PredMiss, ts, ts}
+	if len(chanIDs) > 0 {
+		q += ` AND chan_id IN (?` + strings.Repeat(",?", len(chanIDs)-1) + `)`
+		for _, c := range chanIDs {
+			a = append(a, c)
+		}
+	}
+	res, err := s.DB.Exec(q, a...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // GradePredictions grades every open prediction whose due time has passed.
 // It returns the number graded (hit, miss or void).
 func (s *Store) GradePredictions(now time.Time) (int, error) {

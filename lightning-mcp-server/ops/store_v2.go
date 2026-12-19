@@ -3,6 +3,7 @@ package ops
 import (
 	"database/sql"
 	"encoding/json"
+	"strconv"
 	"time"
 )
 
@@ -47,6 +48,12 @@ func (s *Store) FailedByChan(reason string, since int64) (map[string][2]int64, e
 
 // ------------------------------------------------------ liquidity costs
 
+// Who started a liquidity action.
+const (
+	OriginAgent = "agent" // an approved lnops proposal
+	OriginOwner = "owner" // the owner by hand (loop CLI, a rebalance tool, ...)
+)
+
 // LiquidityCost is one actual (or estimated) liquidity expense.
 type LiquidityCost struct {
 	Ref       string `json:"ref"`
@@ -57,18 +64,73 @@ type LiquidityCost struct {
 	CostSat   int64  `json:"cost_sat"`
 	Estimated bool   `json:"estimated"`
 	Detail    string `json:"detail"`
+	// Origin is OriginAgent or OriginOwner ("" = unknown, counted as the
+	// agent's). Only the agent's costs use up the liquidity budget.
+	Origin string `json:"origin,omitempty"`
 }
 
 // UpsertLiquidityCost stores a cost. An actual value replaces an estimate
-// with the same ref; an estimate never replaces an actual value.
-func (s *Store) UpsertLiquidityCost(c LiquidityCost) error {
-	_, err := s.DB.Exec(`INSERT INTO liquidity_costs(ref, ts, kind, chan_id, amount_sat, cost_sat, estimated, detail)
-		VALUES(?,?,?,?,?,?,?,?)
+// with the same ref; an estimate never replaces an actual value. The origin
+// is set once: a known origin is never overwritten (the executor records
+// its own swaps as the agent's before the swap list is synced).
+// It returns the stored origin.
+func (s *Store) UpsertLiquidityCost(c LiquidityCost) (string, error) {
+	_, err := s.DB.Exec(`INSERT INTO liquidity_costs(ref, ts, kind, chan_id, amount_sat, cost_sat, estimated, detail, origin)
+		VALUES(?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(ref) DO UPDATE SET cost_sat=excluded.cost_sat, estimated=excluded.estimated,
 			detail=excluded.detail, amount_sat=excluded.amount_sat
 		WHERE liquidity_costs.estimated = 1`,
-		c.Ref, c.TS, c.Kind, c.ChanID, c.AmountSat, c.CostSat, b2i(c.Estimated), c.Detail)
-	return err
+		c.Ref, c.TS, c.Kind, c.ChanID, c.AmountSat, c.CostSat, b2i(c.Estimated), c.Detail, c.Origin)
+	if err != nil {
+		return "", err
+	}
+	if c.Origin != "" {
+		if _, err := s.DB.Exec(`UPDATE liquidity_costs SET origin=? WHERE ref=? AND origin=''`, c.Origin, c.Ref); err != nil {
+			return "", err
+		}
+	}
+	var origin string
+	err = s.DB.QueryRow(`SELECT origin FROM liquidity_costs WHERE ref=?`, c.Ref).Scan(&origin)
+	return origin, err
+}
+
+// MarkAgentRebalance records that lnops starts a rebalance into chanID now.
+func (s *Store) MarkAgentRebalance(chanID string, ts int64) {
+	_ = s.SetMeta("agent_rebalance:"+chanID, strconv.FormatInt(ts, 10))
+}
+
+// AgentStartedRebalance reports whether lnops started (or executed) a
+// rebalance into chanID shortly before ts, the payment's resolve time. The
+// external rebalancer may run up to its timeout.
+func (s *Store) AgentStartedRebalance(chanID string, ts int64) bool {
+	if v, err := strconv.ParseInt(s.GetMeta("agent_rebalance:"+chanID), 10, 64); err == nil &&
+		v <= ts+60 && v >= ts-3600 {
+		return true
+	}
+	var n int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM ledger WHERE type='rebalance' AND verdict='executed'
+		AND chan_id=? AND ts BETWEEN ? AND ?`, chanID, ts-3600, ts+600).Scan(&n)
+	return n > 0
+}
+
+// ChannelsOfPeer returns the channels with a peer seen in the last day of
+// snapshots.
+func (s *Store) ChannelsOfPeer(pubkey string) ([]string, error) {
+	rows, err := s.DB.Query(`SELECT DISTINCT chan_id FROM channel_snapshots
+		WHERE peer_pubkey=? AND ts >= (SELECT MAX(ts) FROM channel_snapshots) - 86400`, pubkey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // ------------------------------------------------------------ loop quotes

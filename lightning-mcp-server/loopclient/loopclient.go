@@ -274,6 +274,8 @@ type Swap struct {
 	CostSat       int64 // server + onchain + offchain
 	LastUpdateNs  int64
 	OutgoingChans []string
+	Label         string // lnops sets "lnops:<proposal id>"
+	LastHop       string // Loop In only: hex pubkey of the last hop, "" if any
 }
 
 // ListSwaps returns all swaps known to loopd.
@@ -291,7 +293,12 @@ func (c *Client) ListSwaps(ctx context.Context) ([]Swap, error) {
 		}
 		s := Swap{ID: str(m, "id"), Type: str(m, "type"), State: str(m, "state"), AmountSat: Int(m, "amt"),
 			CostSat:      Int(m, "cost_server") + Int(m, "cost_onchain") + Int(m, "cost_offchain"),
-			LastUpdateNs: Int(m, "last_update_time")}
+			LastUpdateNs: Int(m, "last_update_time"), Label: str(m, "label")}
+		if lh := str(m, "last_hop"); lh != "" {
+			if b, err := base64.StdEncoding.DecodeString(lh); err == nil {
+				s.LastHop = hex.EncodeToString(b)
+			}
+		}
 		if cs, ok := m["outgoing_chan_set"].([]any); ok {
 			for _, c := range cs {
 				s.OutgoingChans = append(s.OutgoingChans, fmt.Sprint(c))
