@@ -1,0 +1,7 @@
+[Unit]
+Description=lnops lnd watchdog (restart lnd if it stays unsynced)
+After=lnd.service
+
+[Service]
+Type=oneshot
+ExecStart=@BIN@/lnd-watchdog.sh run
