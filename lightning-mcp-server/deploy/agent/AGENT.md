@@ -1,7 +1,7 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
 Version: 1.7 (2026-12-19: per-job instructions, ops_check_fee_policy, short channel cards)
-Read this whole file at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
+Read all of it at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
 **Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again.
 
@@ -86,7 +86,7 @@ STEP 4  ops_end_run(run_id, summary, open_items) ← always last
 
 | Tool | What it does | When |
 |---|---|---|
-| `ops_get_instructions()` | Returns this file as installed on the server (`version`, `sha256`, `content`) | First call, every run and chat session |
+| `ops_get_instructions(job)` | Returns this file as installed on the server (`version`, `sha256`, `content`); with `job`, only that job's sections | First call, every run and chat session |
 | `ops_get_briefing(job)` | Returns everything for this run: node status, channel health summary, budget, todo list, active experiments, pending proposals, recent results, last run summary, key playbook rules, limits | Right after `ops_get_instructions`, every run |
 | `ops_end_run(run_id, summary, open_items)` | Saves your run summary. The next run will see it | Last call, every run |
 
@@ -232,10 +232,10 @@ The table (free-form proposal, daily or weekly; always approved by the owner):
   "target": {},
   "action": { "policy": {
     "bands": [
-      { "name": "empty", "max_local_balance_sat": 100000, "fee_ppm": 6000 },
+      { "name": "empty", "max_ratio": 0.05, "fee_ppm": 6000 },
       { "name": "full",  "min_ratio": 0.9, "fee_ppm": 100 }
     ],
-    "default": { "strategy": "proportional", "min_fee_ppm": 2500, "max_fee_ppm": 3000 },
+    "default": { "strategy": "proportional", "min_fee_ppm": 2500, "max_fee_ppm": 4000 },
     "overrides": [ { "chan_id": "...", "fee_ppm": 5000 } ],
     "min_fee_ppm_delta": 100
   } },
