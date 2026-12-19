@@ -399,7 +399,11 @@ func (g Guardrails) evalExpStart(p ops.Proposal, ec EvalContext) Decision {
 	if err != nil {
 		return reject("%s", err)
 	}
-	if d := g.evalPolicy(q, ec); d.Verdict == VerdictReject {
+	// Experiments run unattended: the guide limits are strict here.
+	strict := ec
+	strict.Advisory = false
+	var ignored ops.Risk
+	if d := g.evalPolicy(q, strict, &ignored); d.Verdict == VerdictReject {
 		return reject("intervention: %s", d.Reason)
 	}
 	return Decision{VerdictAuto, ""}
