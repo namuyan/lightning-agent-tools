@@ -101,7 +101,7 @@ vi /opt/lnops/node/creds.env                  # LND_DEPENDENT_UNITS を確認（
 lnopsctl logs creds-check                     # ログ
 ```
 
-**Alby Hub と LNDg**：lnd の tls.cert が変わると、起動時に証明書を読み込むアプリは再起動が要る。ユニットとして動いているなら `creds.env` の `LND_DEPENDENT_UNITS` に書く（例 `"albyhub.service lndg.service"`）。Alby Hub が証明書を**ファイルではなく設定画面に貼り付けた形で持っている**場合は、自動では直せない。その場合は `LND_CERT_FILE` 環境変数でファイルを読む形に切り替えるのが望ましい。charge-lnd は毎回ファイルを読むので対応不要。
+**Alby Hub と LNDg**：lnd の tls.cert が変わると、起動時に証明書を読み込むアプリは再起動が要る。systemd の `--user` ユニットなら `creds.env` の `LND_DEPENDENT_UNITS` にユニット名を（例 `"albyhub.service"`）、Docker のコンテナなら `LND_DEPENDENT_CONTAINERS` にコンテナ名を（`docker ps` の NAMES 列、例 `"lndg"`）書く。`creds-sync.sh status` で名前の誤りを警告する。Alby Hub が証明書を**ファイルではなく設定画面に貼り付けた形で持っている**場合は、自動では直せない。その場合は `LND_CERT_FILE` 環境変数でファイルを読む形に切り替えるのが望ましい。charge-lnd は毎回ファイルを読むので対応不要。
 
 ## Loop DB のバックアップ（loop-backup.sh）
 

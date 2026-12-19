@@ -37,6 +37,8 @@ COMPOSE_DIR=${COMPOSE_DIR:-}                 # deploy/docker of the clone (set b
 # Units restarted after lnd gets a new tls.cert (they read it only at start).
 # loopd is always restarted. Add Alby Hub / LNDg here if they use the cert file.
 LND_DEPENDENT_UNITS=${LND_DEPENDENT_UNITS:-}
+# Docker containers (outside the lnops stack) restarted after lnd renewal, e.g. "lndg".
+LND_DEPENDENT_CONTAINERS=${LND_DEPENDENT_CONTAINERS:-}
 RENEW_DAYS=${RENEW_DAYS:-21}                 # renew when the cert expires within this many days
 AUTO_RENEW=${AUTO_RENEW:-1}                  # 0 = only warn
 AUTO_REBAKE=${AUTO_REBAKE:-1}                # 0 = only warn when executor.macaroon is rejected
@@ -251,9 +253,12 @@ renew_lnd() {
     for u in $LOOP_UNIT $LND_DEPENDENT_UNITS; do
       systemctl --user is-enabled "$u" >/dev/null 2>&1 && systemctl --user restart "$u" || true
     done
+    for c in $LND_DEPENDENT_CONTAINERS; do
+      docker restart "$c" >/dev/null 2>&1 || say "lnd tls.cert renewed, but 'docker restart $c' FAILED. Please restart it by hand."
+    done
     do_sync
     maint_off
-    say "renewed lnd tls.cert ($why). New expiry in $(days_left "$LND_DIR/tls.cert") days. Restarted lnd,$( for u in $LOOP_UNIT $LND_DEPENDENT_UNITS; do printf ' %s' "$u"; done). Old pair: $bak"
+    say "renewed lnd tls.cert ($why). New expiry in $(days_left "$LND_DIR/tls.cert") days. Restarted lnd,$( for u in $LOOP_UNIT $LND_DEPENDENT_UNITS $LND_DEPENDENT_CONTAINERS; do printf ' %s' "$u"; done). Old pair: $bak"
     return 0
   fi
   # roll back
@@ -355,6 +360,13 @@ status() {
   echo "loop DB backup: $(loop_backup_age) h ago"
   echo "compose dir: ${COMPOSE_DIR:-NOT SET}"
   echo "dependent units after lnd renewal: $LOOP_UNIT $LND_DEPENDENT_UNITS"
+  echo "dependent containers after lnd renewal: ${LND_DEPENDENT_CONTAINERS:-none}"
+  for u in $LND_DEPENDENT_UNITS; do
+    systemctl --user cat "$u" >/dev/null 2>&1 || echo "  WARNING: $u is not a systemd --user unit"
+  done
+  for c in $LND_DEPENDENT_CONTAINERS; do
+    docker inspect "$c" >/dev/null 2>&1 || echo "  WARNING: container $c not found"
+  done
 }
 
 # One run at a time (the path unit can fire while a renewal restarts lnd).
