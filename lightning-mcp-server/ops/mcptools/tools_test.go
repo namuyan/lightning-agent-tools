@@ -188,9 +188,19 @@ func TestDailyFlowEndToEnd(t *testing.T) {
 		t.Fatalf("want numbers error, got %v", res)
 	}
 
+	// A prediction is required for accept, with a message that lists the metrics.
 	res, isErr = call(t, r, "ops_submit_proposal", map[string]any{"proposal": map[string]any{
 		"from_candidate": candID, "decision": "accept",
 		"rationale": "Idle 40 days, local ratio 0.9; lower fee to restart outbound flow.", "review_after_days": 7}})
+	if !isErr || !strings.Contains(res["error"].(string), "prediction is required") {
+		t.Fatalf("want prediction error, got %v", res)
+	}
+
+	pred := map[string]any{"metric": "fwd_out_sat", "op": "at_least", "value": 100000, "by_days": 14, "confidence": "low"}
+	res, isErr = call(t, r, "ops_submit_proposal", map[string]any{"proposal": map[string]any{
+		"from_candidate": candID, "decision": "accept",
+		"rationale": "Idle 40 days, local ratio 0.9; lower fee to restart outbound flow.", "review_after_days": 7,
+		"prediction": pred}})
 	if isErr {
 		t.Fatalf("submit: %v", res["error"])
 	}
@@ -201,7 +211,7 @@ func TestDailyFlowEndToEnd(t *testing.T) {
 	// Same channel+type again is refused while pending.
 	if _, isErr := call(t, r, "ops_submit_proposal", map[string]any{"proposal": map[string]any{
 		"from_candidate": candID, "decision": "accept",
-		"rationale": "Idle 40 days, local ratio 0.9 again.", "review_after_days": 7}}); !isErr {
+		"rationale": "Idle 40 days, local ratio 0.9 again.", "review_after_days": 7, "prediction": pred}}); !isErr {
 		t.Fatal("duplicate pending proposal must be refused")
 	}
 
@@ -248,6 +258,11 @@ func TestDailyFlowEndToEnd(t *testing.T) {
 	if len(led) != 1 || led[0].Verdict != "dry_run" {
 		t.Fatalf("ledger: %+v", led)
 	}
+	// A dry-run never takes effect, so its prediction is void.
+	if preds, err := rw.Predictions("", heavy, 0, 10); err != nil || len(preds) != 1 ||
+		preds[0].Status != ops.PredVoid || !strings.Contains(preds[0].Note, "dry_run") {
+		t.Fatalf("dry-run prediction: %v %+v", err, preds)
+	}
 
 	// Live mode: interval rule counts the dry-run change only in dry-run;
 	// a fresh live proposal for the same channel is executed.
@@ -255,13 +270,32 @@ func TestDailyFlowEndToEnd(t *testing.T) {
 	p := ops.Proposal{ID: "manual-1", Type: ops.ActionFeeUpdate, Decision: ops.DecisionAccept,
 		Target: ops.Target{ChanID: heavy}, Action: map[string]any{"fee_ppm": 300.0},
 		Rationale: "ratio 0.9, idle 40 days", Evidence: []ops.Evidence{{Source: "test"}},
-		ExpectedEffect: "x", ReviewAfter: "2026-12-30"}
+		ExpectedEffect: "x", ReviewAfter: "2026-12-30",
+		Prediction: &ops.Prediction{Metric: "fwd_count", Op: ops.PredAtLeast, Value: 1, ByDays: 7, Confidence: "medium"}}
 	if _, err := q.SubmitProposal(p); err != nil {
 		t.Fatal(err)
 	}
 	rep, _ = ex.RunOnce(context.Background())
 	if rep.Verdicts["executed"] != 1 || node.applied != 1 {
 		t.Fatalf("live report: %+v applied=%d", rep, node.applied)
+	}
+	// Executed: the prediction opens with a due date; grading before it
+	// is due changes nothing, after it is due it is hit, miss or void.
+	preds, err := rw.Predictions(ops.PredOpen, heavy, 0, 10)
+	if err != nil || len(preds) != 1 || preds[0].ProposalID != "manual-1" || preds[0].DueTS != now.Unix()+7*86400 {
+		t.Fatalf("open prediction: %v %+v", err, preds)
+	}
+	if n, err := rw.GradePredictions(now.Add(24 * time.Hour)); err != nil || n != 0 {
+		t.Fatalf("early grade: %d %v", n, err)
+	}
+	if n, err := rw.GradePredictions(now.Add(8 * 24 * time.Hour)); err != nil || n != 1 {
+		t.Fatalf("grade: %d %v", n, err)
+	}
+	if preds, _ := rw.Predictions("", heavy, 0, 10); preds[0].Status == ops.PredOpen {
+		t.Fatalf("still open after grading: %+v", preds[0])
+	}
+	if ps, err := rw.BuildPredictionSummary(now.Add(8 * 24 * time.Hour)); err != nil || ps.Scorecard30d.Void+ps.Scorecard30d.Overall.Graded != 2 {
+		t.Fatalf("summary: %v %+v", err, ps)
 	}
 }
 

@@ -163,7 +163,8 @@ func TestExpandShort(t *testing.T) {
 	now := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
 	c := testCandidate()
 	good := ShortProposal{FromCandidate: c.ID, Decision: "accept",
-		Rationale: "Watch: idle 16 days, local ratio 0.86.", ReviewAfterDays: 7}
+		Rationale: "Watch: idle 16 days, local ratio 0.86.", ReviewAfterDays: 7,
+		Prediction: &Prediction{Metric: "fwd_count", Op: PredAtLeast, Value: 1, ByDays: 14, Confidence: "low"}}
 	p, err := ExpandShort(good, c, "20261216-fee-0001", "run-x", now)
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +209,8 @@ func TestValidateFree(t *testing.T) {
 	p := FreeProposal{Type: ActionFeeUpdate, Target: Target{ChanID: "1"},
 		Action: map[string]any{"fee_ppm": 300}, Rationale: "flow 1900000 sat out in 7 days, ratio 0.18",
 		Evidence:       []Evidence{{Source: "ops_get_channel", ChanID: "1", Field: "flow_7d.out_sat", Value: 1900000}},
-		ExpectedEffect: "slow drain by 30%", ReviewAfterDays: 7}
+		ExpectedEffect: "slow drain by 30%", ReviewAfterDays: 7,
+		Prediction: &Prediction{Metric: "local_ratio", Op: PredAtLeast, Value: 0.15, ByDays: 7, Confidence: "medium"}}
 	if err := ValidateFree(p, AllowedActions(JobWeekly, Budget{})); err != nil {
 		t.Fatal(err)
 	}
@@ -307,5 +309,82 @@ func TestParsePlaybookRules(t *testing.T) {
 	}
 	if got := parsePlaybookRules(string(b), 10); len(got) != 0 {
 		t.Fatalf("shipped template: got %q", got)
+	}
+}
+
+func TestPredictionValidation(t *testing.T) {
+	c := testCandidate()
+	now := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+	base := ShortProposal{FromCandidate: c.ID, Decision: "accept",
+		Rationale: "Watch: idle 16 days, local ratio 0.86.", ReviewAfterDays: 7}
+	cases := []struct {
+		pr   *Prediction
+		want string
+	}{
+		{nil, "prediction is required"},
+		{&Prediction{Metric: "local_ratio", Op: PredAtLeast, Value: 25, ByDays: 7, Confidence: "low"}, "not percent: write 0.25"},
+		{&Prediction{Metric: "flow", Op: PredAtLeast, Value: 1, ByDays: 7, Confidence: "low"}, "metric \"flow\" is unknown"},
+		{&Prediction{Metric: "fwd_out_sat", Op: ">=", Value: 1, ByDays: 7, Confidence: "low"}, "op must be"},
+		{&Prediction{Metric: "fwd_out_sat", Op: PredAtLeast, Value: 1, ByDays: 0, Confidence: "low"}, "by_days must be"},
+		{&Prediction{Metric: "fwd_out_sat", Op: PredAtLeast, Value: 1, ByDays: 7, Confidence: "sure"}, "confidence must be"},
+		{&Prediction{Metric: "fwd_out_sat", Op: PredAtMost, Value: 0, ByDays: 7, Confidence: "low"}, "predicts nothing will happen"},
+	}
+	for _, tc := range cases {
+		sp := base
+		sp.Prediction = tc.pr
+		_, err := ExpandShort(sp, c, "id", "r", now)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%+v: want %q, got %v", tc.pr, tc.want, err)
+		}
+	}
+	// Skip needs no prediction but may carry one (a no-action forecast).
+	skip := ShortProposal{FromCandidate: c.ID, Decision: "skip", Rationale: "Skip: 2 rejects in 7 days.",
+		Prediction: &Prediction{Metric: "local_ratio", Op: PredAtMost, Value: 0.1, ByDays: 7, Confidence: "medium"}}
+	p, err := ExpandShort(skip, c, "id", "r", now)
+	if err != nil || p.Prediction == nil {
+		t.Fatalf("skip with prediction: %v %+v", err, p.Prediction)
+	}
+	if !PredictionRequired(ActionFeeUpdate, DecisionAccept) || PredictionRequired(ActionOpenChannel, DecisionAccept) ||
+		PredictionRequired(ActionFeeUpdate, DecisionSkip) {
+		t.Fatal("PredictionRequired")
+	}
+	if got := predictionState("dry_run"); got != PredVoid {
+		t.Fatalf("dry_run -> %s", got)
+	}
+	if predictionState("skipped") != PredOpen || predictionState("executed") != PredOpen ||
+		predictionState("pending_approval") != PredPending {
+		t.Fatal("predictionState")
+	}
+}
+
+func TestJudgeAndScorecard(t *testing.T) {
+	ge := Prediction{Op: PredAtLeast, Value: 100}
+	le := Prediction{Op: PredAtMost, Value: 0.2}
+	if ge.Judge(100) != PredHit || ge.Judge(99) != PredMiss || le.Judge(0.2) != PredHit || le.Judge(0.21) != PredMiss {
+		t.Fatal("judge")
+	}
+	row := func(conf, metric, status string) PredictionRow {
+		return PredictionRow{Confidence: conf, Metric: metric, Status: status}
+	}
+	rows := []PredictionRow{
+		row("high", "fwd_out_sat", PredMiss), row("high", "fwd_out_sat", PredMiss), row("high", "fwd_out_sat", PredHit),
+		row("low", "local_ratio", PredHit), row("low", "local_ratio", PredHit), row("low", "local_ratio", PredMiss),
+		row("medium", "local_ratio", PredVoid), row("medium", "local_ratio", PredOpen),
+	}
+	sc := BuildScorecard(rows, 30)
+	if sc.Overall.Graded != 6 || sc.Overall.Hit != 3 || *sc.Overall.RatePct != 50 || sc.Void != 1 || sc.Open != 1 {
+		t.Fatalf("overall: %+v", sc)
+	}
+	notes := strings.Join(sc.Notes, "|")
+	for _, want := range []string{"overconfident", "do not separate", "fwd_out_sat predictions are usually wrong"} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("notes missing %q: %s", want, notes)
+		}
+	}
+	if sc := BuildScorecard(nil, 30); sc.Overall.RatePct != nil || len(sc.Notes) != 1 {
+		t.Fatalf("empty: %+v", sc)
+	}
+	if !strings.Contains(BalanceSide(0.03), "nearly empty") || BalanceSide(0.5) != "balanced" {
+		t.Fatal("BalanceSide")
 	}
 }

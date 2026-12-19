@@ -121,7 +121,7 @@ func (s *Service) Register(r Registrar) []string {
 			InputSchema: schema(map[string]any{"path": str("path relative to kb/")}, "path")},
 			s.handleReadKB, all},
 		{&mcp.Tool{Name: "ops_submit_proposal",
-			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (>=2 numbers),\"review_after_days\",\"modifications\"?}. Free form (weekly, or experiment_stop): {type,target,action,rationale,evidence,expected_effect,review_after_days}.",
+			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (>=2 numbers),\"review_after_days\",\"modifications\"?,\"prediction\"}. Free form (weekly, or experiment_stop): {type,target,action,rationale,evidence,expected_effect,review_after_days,prediction}. prediction is required for accept/modify (except experiments, open, close) and optional for skip: {\"metric\": one of briefing.predictions.metrics, \"op\": \"at_least\"|\"at_most\", \"value\", \"by_days\": 1-60, \"confidence\": low|medium|high}. The code records the baseline and grades it; you never grade your own predictions.",
 			InputSchema: schema(map[string]any{"proposal": map[string]any{"type": "object"}}, "proposal")},
 			s.handleSubmit, dw},
 		{&mcp.Tool{Name: "ops_experiment_note", Description: "Append a dated note with today's numbers to an experiment log.",
@@ -294,6 +294,14 @@ func (s *Service) handleChannel(ctx context.Context, req *mcp.CallToolRequest) (
 		"reasons":     h.Result.Reasons,
 		"metrics":     h.Metrics,
 		"local_ratio": h.Metrics.LocalRatio(),
+		"balance":     ops.BalanceSide(h.Metrics.LocalRatio()),
+	}
+	if preds, err := s.cfg.Store.Predictions("", id, s.cfg.Now().Add(-90*24*time.Hour).Unix(), 10); err == nil {
+		list := make([]map[string]any, 0, len(preds))
+		for _, r := range preds {
+			list = append(list, ops.PredictionBrief(r))
+		}
+		card["predictions"] = list
 	}
 	if chans, err := s.cfg.Store.LatestChannels(); err == nil {
 		for _, c := range chans {

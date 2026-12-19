@@ -25,6 +25,7 @@ type ShortProposal struct {
 	ReviewAfterDays int            `json:"review_after_days"`
 	Modifications   map[string]any `json:"modifications,omitempty"`
 	ExperimentID    string         `json:"experiment_id,omitempty"`
+	Prediction      *Prediction    `json:"prediction,omitempty"`
 }
 
 // FreeProposal is the free-form proposal (AGENT.md §5.2, weekly job only).
@@ -39,6 +40,7 @@ type FreeProposal struct {
 	ExperimentID    string         `json:"experiment_id,omitempty"`
 	Confidence      string         `json:"confidence,omitempty"`
 	Alternatives    []string       `json:"alternatives_considered,omitempty"`
+	Prediction      *Prediction    `json:"prediction,omitempty"`
 }
 
 // ValidationError collects one-sentence, actionable error messages
@@ -195,6 +197,7 @@ func ExpandShort(p ShortProposal, c Candidate, id, runID string,
 			action[k] = int64(math.Round(nv))
 		}
 	}
+	checkPrediction(ve, p.Prediction, c.Type, p.Decision, c.ChanID)
 	if err := ve.orNil(); err != nil {
 		return Proposal{}, err
 	}
@@ -220,6 +223,7 @@ func ExpandShort(p ShortProposal, c Candidate, id, runID string,
 		ExpectedEffect: c.ExpectedEffect,
 		ReviewAfter:    now.UTC().AddDate(0, 0, review).Format("2006-01-02"),
 		ExperimentID:   p.ExperimentID,
+		Prediction:     p.Prediction,
 	}, nil
 }
 
@@ -247,6 +251,7 @@ func ValidateFree(p FreeProposal, allowed []string) error {
 		ve.add("expected_effect is required: state what should change and by how much")
 	}
 	checkReview(ve, p.ReviewAfterDays, true)
+	checkPrediction(ve, p.Prediction, p.Type, DecisionAccept, p.Target.ChanID)
 	return ve.orNil()
 }
 
@@ -268,6 +273,7 @@ func ExpandFree(p FreeProposal, id, runID string, now time.Time) Proposal {
 		ExperimentID:   p.ExperimentID,
 		Confidence:     p.Confidence,
 		Alternatives:   p.Alternatives,
+		Prediction:     p.Prediction,
 	}
 }
 
@@ -300,6 +306,9 @@ func ValidateFull(p Proposal) error {
 		if _, err := time.Parse("2006-01-02", p.ReviewAfter); err != nil {
 			ve.add("review_after must be a YYYY-MM-DD date")
 		}
+	}
+	if p.Prediction != nil {
+		checkPrediction(ve, p.Prediction, p.Type, p.Decision, p.Target.ChanID)
 	}
 	checkRationale(ve, p.Rationale)
 	return ve.orNil()

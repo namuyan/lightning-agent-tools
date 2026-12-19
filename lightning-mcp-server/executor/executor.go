@@ -114,6 +114,11 @@ func (e *Executor) ledger(p ops.Proposal, verdict, reason, detail string, amount
 	if err != nil {
 		e.logf("ledger write failed for %s: %v", p.ID, err)
 	}
+	// The prediction opens when the proposal takes effect (executed or
+	// skipped) and is voided when it never does (dry_run, rejected, error).
+	if err := e.Store.TrackPrediction(p, verdict, e.now().Unix()); err != nil {
+		e.logf("prediction write failed for %s: %v", p.ID, err)
+	}
 	e.logf("%s %s %s chan=%s: %s", verdict, p.ID, p.Type, ChanOf(p), reason)
 }
 
@@ -124,6 +129,15 @@ func (e *Executor) moveDone(p ops.Proposal) {
 	if err := os.Rename(src, dst); err != nil {
 		e.logf("could not move %s to done/: %v", p.ID, err)
 	}
+}
+
+func predictionLine(p ops.Proposal) string {
+	if p.Prediction == nil {
+		return ""
+	}
+	r := ops.PredictionRow{Metric: p.Prediction.Metric, Op: p.Prediction.Op, Value: p.Prediction.Value,
+		ByDays: p.Prediction.ByDays, Confidence: p.Prediction.Confidence}
+	return "\nprediction: " + r.Statement()
 }
 
 func describe(p ops.Proposal) string {
@@ -240,8 +254,8 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 		}
 		e.ledger(p, "pending_approval", d.Reason, describe(p), 0, 0)
 		e.notify("warning", "Approval needed: "+p.Type+" "+p.ID,
-			fmt.Sprintf("%s\naction: %s\nrationale: %s\nexpected: %s\n\nApprove: execute approve %s\nReject: execute reject %s <reason>",
-				p.Type, describe(p), p.Rationale, p.ExpectedEffect, p.ID, p.ID))
+			fmt.Sprintf("%s\naction: %s\nrationale: %s\nexpected: %s%s\n\nApprove: execute approve %s\nReject: execute reject %s <reason>",
+				p.Type, describe(p), p.Rationale, p.ExpectedEffect, predictionLine(p), p.ID, p.ID))
 		return "pending_approval"
 	}
 	return e.apply(ctx, p, ec, execErrors)

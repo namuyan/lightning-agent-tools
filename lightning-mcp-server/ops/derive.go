@@ -18,6 +18,9 @@ type DeriveResult struct {
 	CandidatesKept  bool           `json:"candidates_kept"`
 	// ExperimentEvents lists stop conditions met / experiments ended.
 	ExperimentEvents []string `json:"experiment_events,omitempty"`
+	// PredictionsGraded is the number of predictions graded in this run.
+	PredictionsGraded int    `json:"predictions_graded"`
+	PredictionError   string `json:"prediction_error,omitempty"`
 }
 
 // ChanHeight extracts the funding block height from a short channel id.
@@ -69,6 +72,13 @@ func (s *Store) Derive(now time.Time, date string, t HealthThresholds, l Limits,
 	}
 
 	res.ExperimentEvents = s.monitorExperiments(date, health)
+
+	// Grading must not block health and candidates: record the error only.
+	if n, err := s.GradePredictions(now); err != nil {
+		res.PredictionError = err.Error()
+	} else {
+		res.PredictionsGraded = n
+	}
 
 	if s.HasCandidates(date) && !force {
 		res.CandidatesKept = true

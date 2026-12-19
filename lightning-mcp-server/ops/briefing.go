@@ -10,7 +10,7 @@ import (
 // TodoItem is one step for the agent, in the order it should be done.
 type TodoItem struct {
 	Step         int      `json:"step"`
-	Kind         string   `json:"kind"` // flag_human | recover | experiment_check | experiment_stop | experiment_conclude | postmortem | playbook_review | weekly_report | describe_alert
+	Kind         string   `json:"kind"` // flag_human | recover | experiment_check | experiment_stop | experiment_conclude | postmortem | prediction_review | playbook_review | weekly_report | describe_alert
 	ChanID       string   `json:"chan_id,omitempty"`
 	Label        string   `json:"label,omitempty"`
 	CandidateIDs []string `json:"candidate_ids,omitempty"`
@@ -38,10 +38,14 @@ type Briefing struct {
 	RecentResults     []any          `json:"recent_results"`
 	LastRun           *RunRecord     `json:"last_run"`
 	PlaybookTop       []string       `json:"playbook_top"`
-	Alert             *Alert         `json:"alert,omitempty"`
-	Views             []string       `json:"views,omitempty"`
-	KBFiles           []string       `json:"kb_files,omitempty"`
-	Warnings          []string       `json:"warnings,omitempty"`
+	// Predictions: your accuracy (scorecards with notes on your habits),
+	// predictions graded in the last 7 days, predictions still open, and
+	// the metrics a prediction may use.
+	Predictions *PredictionSummary `json:"predictions,omitempty"`
+	Alert       *Alert             `json:"alert,omitempty"`
+	Views       []string           `json:"views,omitempty"`
+	KBFiles     []string           `json:"kb_files,omitempty"`
+	Warnings    []string           `json:"warnings,omitempty"`
 }
 
 // BriefingInput bundles what BuildBriefing needs.
@@ -172,6 +176,12 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 		})
 	}
 
+	if ps, err := in.Store.BuildPredictionSummary(now); err == nil {
+		b.Predictions = ps
+	} else {
+		b.Warnings = append(b.Warnings, "predictions unavailable: "+err.Error())
+	}
+
 	b.LastRun = in.Queue.LastRun(string(in.Job))
 	b.PlaybookTop = playbookTop(in.KB, 10)
 
@@ -259,6 +269,8 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 			add(TodoItem{Kind: "review_open_close", CandidateIDs: paid,
 				Note: "open/close candidates always go to the human: accept only with payback days and budget impact in the rationale, otherwise skip"})
 		}
+		add(TodoItem{Kind: "prediction_review",
+			Note: "read briefing.predictions: copy scorecard_30d overall and every note into the weekly report, and for each missed prediction in recent_graded write one sentence on what you misjudged"})
 		add(TodoItem{Kind: "playbook_review", Path: "playbook.md",
 			Note: "update rules only from concluded experiments; never raise to high from one experiment"})
 		year, week := now.ISOWeek()

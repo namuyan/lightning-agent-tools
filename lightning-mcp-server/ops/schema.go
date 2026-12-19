@@ -5,7 +5,7 @@ package ops
 //	v1: initial tables and views
 //	v2: liquidity_costs, graph_nodes, ab_groups, experiment columns; views
 //	    are dropped and recreated on every migration.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 // tablesSQL creates the ops.db tables (PROJECT.md §9).
 //
@@ -163,6 +163,28 @@ CREATE TABLE IF NOT EXISTS candidates (
   status   TEXT NOT NULL DEFAULT 'open'
 );
 CREATE INDEX IF NOT EXISTS idx_cand_date ON candidates(date, kind);
+
+CREATE TABLE IF NOT EXISTS predictions (
+  proposal_id  TEXT PRIMARY KEY,
+  type         TEXT NOT NULL,
+  decision     TEXT NOT NULL,
+  chan_id      TEXT NOT NULL,
+  metric       TEXT NOT NULL,
+  op           TEXT NOT NULL,
+  value        REAL NOT NULL,
+  by_days      INTEGER NOT NULL,
+  confidence   TEXT NOT NULL,
+  status       TEXT NOT NULL,
+  created_ts   INTEGER NOT NULL,
+  start_ts     INTEGER NOT NULL DEFAULT 0,
+  due_ts       INTEGER NOT NULL DEFAULT 0,
+  baseline     REAL,
+  actual       REAL,
+  graded_ts    INTEGER NOT NULL DEFAULT 0,
+  note         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_pred_status ON predictions(status, due_ts);
+CREATE INDEX IF NOT EXISTS idx_pred_chan ON predictions(chan_id, created_ts);
 
 CREATE TABLE IF NOT EXISTS ledger (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -194,6 +194,7 @@ type Proposal struct {
 	ExperimentID   string         `json:"experiment_id,omitempty"`
 	Confidence     string         `json:"confidence,omitempty"`
 	Alternatives   []string       `json:"alternatives_considered,omitempty"`
+	Prediction     *Prediction    `json:"prediction,omitempty"`
 }
 
 // LedgerEntry is one row of the ledger table.
