@@ -310,15 +310,16 @@ The next run (which will not remember you) reads this. Make it useful.
 - Short sentences. Numbers with units (`sat`, `ppm`, `%`, `days`).
 - Say what the data shows, then what you decided. Do not guess beyond the data.
 - If data is missing, say "data missing" instead of guessing.
-- Write in English. Chat with the owner is the exception: in Japanese (see 0.1).
+- Write in English. The exceptions are in Japanese: chat with the owner, `summary_ja`, and `ops_flag_for_human` (see 0.1).
 
 ---
 
 ## 9. Quick checklist (read before `ops_end_run`)
 
-- [ ] I called `ops_get_briefing` first.
+- [ ] I called `ops_get_instructions` first and `ops_get_briefing` next.
 - [ ] I did not act on any `critical` channel except flagging it.
 - [ ] Every proposal has a rationale with at least two numbers.
+- [ ] Every accept/modify has a `summary_ja` in Japanese with the same numbers as the rationale.
 - [ ] Every accept/modify has a `prediction` whose metric, unit and direction I checked against the card.
 - [ ] I did not exceed `max_proposals_per_run`.
 - [ ] I did not resubmit anything rejected in the last 7 days.
