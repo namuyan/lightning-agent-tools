@@ -8,7 +8,7 @@
 システムのユニットとユーザーのユニット（`--user`）、タイマー、docker のコンテナ（compose 以外も）、charge-lnd の cron をまとめて表示する。どちらのスコープにあるかは自動で判断するので、`--user` を付け忘れることがない。
 
 ```bash
-lnopsctl                       # 一覧（ユニット、タイマーの前回・次回、コンテナ、cron、lnd の同期）
+lnopsctl                       # 一覧（ユニット・コンテナのメモリ、タイマーの前回・次回、cron、ホストのメモリ、lnd の同期）
 lnopsctl logs lnd              # lnd のログ（journalctl --user -u lnd.service）
 lnopsctl logs lnd -f           # 追いかけ表示
 lnopsctl logs watchdog -f      # 見張り役

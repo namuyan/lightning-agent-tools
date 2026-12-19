@@ -36,6 +36,24 @@ sc() { # scope, args...
 short_ts() { # "Sat 2026-12-19 01:05:01 JST" -> "12-19 01:05"
   printf '%s' "$1" | sed -n 's/^[A-Za-z]* [0-9]*-\([0-9]*-[0-9]*\) \([0-9]*:[0-9]*\).*/\1 \2/p'
 }
+# fmt_bytes BYTES -> "512.3MB" (integer part at most 3 digits, 1 decimal)
+fmt_bytes() {
+  awk -v b="$1" 'BEGIN{
+    if (b == "" || b !~ /^[0-9.]+$/ || b+0 >= 18000000000000000000) { print "-"; exit }
+    split("KB MB GB TB", U, " "); i = 0
+    while (b >= 1000 && i < 4) { b /= 1024; i++ }
+    if (i == 0) printf "%dB", b; else printf "%.1f%s", b, U[i] }'
+}
+# to_bytes "123.4MiB" -> bytes (docker stats units)
+to_bytes() {
+  printf '%s' "$1" | awk '{
+    n = $0; sub(/[A-Za-z]+$/, "", n); u = $0; sub(/^[0-9.]+/, "", u)
+    m = 1
+    if (u == "KiB") m = 1024; else if (u == "MiB") m = 1048576; else if (u == "GiB") m = 1073741824
+    else if (u == "kB") m = 1000; else if (u == "MB") m = 1e6; else if (u == "GB") m = 1e9
+    printf "%.0f", n * m }'
+}
+
 color_state() { # state, width
   case "$1" in
     active|running|waiting|listening|exited) c=$G ;;
@@ -78,12 +96,13 @@ resolve() {
 }
 
 status() {
-  printf '%s%-7s %-34s %-10s %-10s %-12s %-12s %s%s\n' "$B" SCOPE UNIT ACTIVE SUB SINCE/LAST NEXT ENABLED "$N"
+  notenabled=$(mktemp); failed=$(mktemp); trap 'rm -f "$notenabled" "$failed"' EXIT
+  printf '%s%-7s %-34s %-10s %-10s %8s  %-12s %s%s\n' "$B" SCOPE UNIT ACTIVE SUB MEM SINCE/LAST NEXT "$N"
   units=$(list_units)
   printf '%s\n' "$units" | while read -r scope unit; do
     [ -n "$unit" ] || continue
     props=$(sc "$scope" show -p LoadState -p ActiveState -p SubState -p UnitFileState \
-      -p ActiveEnterTimestamp -p LastTriggerUSec -p Result "$unit" 2>/dev/null)
+      -p ActiveEnterTimestamp -p LastTriggerUSec -p Result -p MemoryCurrent "$unit" 2>/dev/null)
     get() { printf '%s\n' "$props" | sed -n "s/^$1=//p"; }
     # a unit that is only referenced (e.g. After=lnd.service in the other scope)
     [ "$(get LoadState)" = loaded ] || continue
@@ -94,7 +113,10 @@ status() {
         base=${unit%.service}
         if printf '%s\n' "$units" | grep -Eq "^$scope $base\.(timer|path)\$" && [ "$act" != failed ]; then continue; fi ;;
     esac
-    next=
+    case "$en" in enabled|enabled-runtime|static|indirect|generated|transient|alias|"") ;;
+      *) printf '%s %s %s\n' "$scope" "$unit" "$en" >> "$notenabled" ;;
+    esac
+    next=; mem=-
     case "$unit" in
       *.timer|*.path)
         [ "$unit" = "${unit%.timer}" ] || next=$(sc "$scope" list-timers --all --no-legend --no-pager "$unit" 2>/dev/null |
@@ -105,18 +127,47 @@ status() {
         res=$(printf '%s\n' "$sp" | sed -n 's/^Result=//p')
         last=$(short_ts "$(printf '%s\n' "$sp" | sed -n 's/^ExecMainExitTimestamp=//p')")
         [ -n "$last" ] || last=$(short_ts "$(get LastTriggerUSec)") ;;
-      *) last=$(short_ts "$(get ActiveEnterTimestamp)") ;;
+      *) last=$(short_ts "$(get ActiveEnterTimestamp)")
+         [ "$act" = active ] && mem=$(fmt_bytes "$(get MemoryCurrent)") ;;
     esac
-    [ -n "$res" ] && [ "$res" != success ] && sub="failed($res)"
-    printf '%-7s %-34s %s %s %-12s %-12s %s\n' "$scope" "$unit" \
-      "$(color_state "$act" 10)" "$(color_state "$sub" 10)" "${last:--}" "${next:--}" "${en:--}"
+    if [ -n "$res" ] && [ "$res" != success ]; then
+      sub=failed; printf '%s %s %s\n' "$scope" "$unit" "$res" >> "$failed"
+    fi
+    printf '%-7s %-34s %s %s %8s  %-12s %s\n' "$scope" "$unit" \
+      "$(color_state "$act" 10)" "$(color_state "$sub" 10)" "$mem" "${last:--}" "${next:--}"
   done
+  if [ -s "$failed" ]; then
+    printf '%slast run failed (see: lnopsctl logs UNIT):%s\n' "$R" "$N"
+    while read -r scope unit res; do printf '  %-7s %-34s %s\n' "$scope" "$unit" "$res"; done < "$failed"
+  fi
+  if [ -s "$notenabled" ]; then
+    printf '%snot enabled (will not start at boot):%s\n' "$Y" "$N"
+    while read -r scope unit en; do printf '  %-7s %-34s %s\n' "$scope" "$unit" "$en"; done < "$notenabled"
+  else
+    echo "all units enabled"
+  fi
 
   if command -v docker >/dev/null 2>&1; then
-    printf '\n%sdocker%s\n' "$B" "$N"
-    docker ps -a --format 'table {{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.project"}}' 2>&1 |
-      sed '1s/project$/compose/' || true
+    printf '\n%s%-28s %-9s %8s  %-24s %s%s\n' "$B" CONTAINER STATE MEM STATUS COMPOSE "$N"
+    stats=$(docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' 2>/dev/null | awk '{print $1, $2}')
+    docker ps -a --format '{{.Names}}|{{.State}}|{{.Status}}|{{.Label "com.docker.compose.project"}}' 2>&1 |
+      while IFS='|' read -r name state st proj; do
+        [ -n "$state" ] || { echo "$name"; continue; }   # docker error line
+        mem=-
+        if [ "$state" = running ]; then
+          m=$(printf '%s\n' "$stats" | awk -v n="$name" '$1 == n {print $2}')
+          [ -n "$m" ] && mem=$(fmt_bytes "$(to_bytes "$m")")
+        fi
+        printf '%-28s %s %8s  %-24s %s\n' "$name" "$(color_state "$state" 9)" "$mem" "$st" "${proj:--}"
+      done
   fi
+
+  printf '\n%shost memory%s\n' "$B" "$N"
+  awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2}
+       END{printf "%d %d %d %d\n", t*1024, (t-a)*1024, a*1024, (st-sf)*1024}' /proc/meminfo |
+    while read -r t u a sw; do
+      printf '  used %s / %s   available %s   swap used %s\n' "$(fmt_bytes "$u")" "$(fmt_bytes "$t")" "$(fmt_bytes "$a")" "$(fmt_bytes "$sw")"
+    done
 
   printf '\n%scron%s\n' "$B" "$N"
   crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -E "$CRON_PATTERN" || echo "  (no cron line matching '$CRON_PATTERN')"
