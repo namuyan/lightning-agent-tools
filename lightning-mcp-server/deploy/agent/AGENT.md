@@ -1,6 +1,6 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.2 (2026-12-16)
+Version: 1.3 (2026-12-19: predictions, 5.7)
 Read this whole file at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
 ---
