@@ -232,6 +232,12 @@ type Budget struct {
 	Net90dSat      int64 `json:"net_90d_sat"`
 	// Rebalance24hSat is the rebalance spend in the last 24 h.
 	Rebalance24hSat int64 `json:"rebalance_24h_sat"`
+	// OwnerSpent30dSat and OwnerCost90dSat are the costs of liquidity
+	// actions the owner ran by hand (a Loop or rebalance that lnops did not
+	// start). They are not part of spent_sat, so they do not use up the
+	// agent's budget, but they are part of cost_90d_sat and net_90d_sat.
+	OwnerSpent30dSat int64 `json:"owner_spent_30d_sat"`
+	OwnerCost90dSat  int64 `json:"owner_cost_90d_sat"`
 }
 
 // ComputeBudget derives the budget from income and cost totals.

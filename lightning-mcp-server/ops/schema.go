@@ -5,7 +5,10 @@ package ops
 //	v1: initial tables and views
 //	v2: liquidity_costs, graph_nodes, ab_groups, experiment columns; views
 //	    are dropped and recreated on every migration.
-const SchemaVersion = 3
+//	v3: predictions
+//	v4: liquidity_costs.origin (agent | owner); the budget counts only
+//	    the agent's costs, the 90-day net counts all
+const SchemaVersion = 4
 
 // tablesSQL creates the ops.db tables (PROJECT.md §9).
 //
@@ -224,7 +227,8 @@ CREATE TABLE IF NOT EXISTS liquidity_costs (
   amount_sat  INTEGER NOT NULL DEFAULT 0,
   cost_sat    INTEGER NOT NULL DEFAULT 0,
   estimated   INTEGER NOT NULL DEFAULT 0,
-  detail      TEXT NOT NULL DEFAULT ''
+  detail      TEXT NOT NULL DEFAULT '',
+  origin      TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_liq_ts ON liquidity_costs(ts);
 
@@ -259,6 +263,16 @@ var experimentColumnsV2 = []struct{ name, ddl string }{
 	{"stop_reason", "TEXT NOT NULL DEFAULT ''"},
 	{"conclusion", "TEXT NOT NULL DEFAULT ''"},
 	{"created_at", "INTEGER NOT NULL DEFAULT 0"},
+}
+
+// addedColumns are columns added to existing tables after v1. Migrate adds
+// the ones that are missing (CREATE TABLE IF NOT EXISTS does not).
+var addedColumns = []struct {
+	table string
+	cols  []struct{ name, ddl string }
+}{
+	{"experiments", experimentColumnsV2},
+	{"liquidity_costs", []struct{ name, ddl string }{{"origin", "TEXT NOT NULL DEFAULT ''"}}},
 }
 
 // viewNames lists every view so that migrations can drop and recreate them.
@@ -332,13 +346,17 @@ SELECT
   (SELECT COALESCE(CAST(SUM(fee_msat)/1000 AS INTEGER),0) FROM forwards
      WHERE ts >= ` + nowSQL + ` - 30*86400) AS income_30d_sat,
   (SELECT COALESCE(SUM(cost_sat),0) FROM liquidity_costs
-     WHERE ts >= ` + nowSQL + ` - 30*86400) AS cost_30d_sat,
+     WHERE origin <> 'owner' AND ts >= ` + nowSQL + ` - 30*86400) AS cost_30d_sat,
   (SELECT COALESCE(CAST(SUM(fee_msat)/1000 AS INTEGER),0) FROM forwards
      WHERE ts >= ` + nowSQL + ` - 90*86400) AS income_90d_sat,
   (SELECT COALESCE(SUM(cost_sat),0) FROM liquidity_costs
      WHERE ts >= ` + nowSQL + ` - 90*86400) AS cost_90d_sat,
   (SELECT COALESCE(SUM(cost_sat),0) FROM liquidity_costs
-     WHERE kind = 'rebalance' AND ts >= ` + nowSQL + ` - 86400) AS rebalance_24h_sat;
+     WHERE kind = 'rebalance' AND origin <> 'owner' AND ts >= ` + nowSQL + ` - 86400) AS rebalance_24h_sat,
+  (SELECT COALESCE(SUM(cost_sat),0) FROM liquidity_costs
+     WHERE origin = 'owner' AND ts >= ` + nowSQL + ` - 30*86400) AS owner_cost_30d_sat,
+  (SELECT COALESCE(SUM(cost_sat),0) FROM liquidity_costs
+     WHERE origin = 'owner' AND ts >= ` + nowSQL + ` - 90*86400) AS owner_cost_90d_sat;
 
 CREATE VIEW v_ab_compare AS
 WITH fw AS (

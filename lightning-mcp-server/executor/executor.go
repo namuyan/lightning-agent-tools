@@ -136,6 +136,15 @@ func (e *Executor) Halt(reason string) error {
 	return os.WriteFile(e.HaltFile, []byte(msg), 0o640)
 }
 
+// originOf tells whose liquidity cost a proposal causes: the owner's when
+// the owner wrote it (source "human"), otherwise the agent's.
+func originOf(p ops.Proposal) string {
+	if p.Source == "human" {
+		return ops.OriginOwner
+	}
+	return ops.OriginAgent
+}
+
 func (e *Executor) ledger(p ops.Proposal, verdict, reason, detail string, amount, cost int64) {
 	err := e.Store.InsertLedger(ops.LedgerEntry{
 		TS: e.now().Unix(), ProposalID: p.ID, Type: p.Type, ChanID: ChanOf(p),
@@ -322,6 +331,9 @@ func (e *Executor) apply(ctx context.Context, p ops.Proposal, ec EvalContext, ex
 		}
 		amt, _, _ := num(p.Action, "amount_sat")
 		ppm, _, _ := num(p.Action, "max_fee_ppm")
+		// Mark the start first: the collector may see the payment before
+		// the ledger row below exists, and must not count it as the owner's.
+		e.Store.MarkAgentRebalance(strAct(p, "to_chan"), e.now().Unix())
 		out, err := e.Rebalancer.Rebalance(ctx, strAct(p, "from_chan"), strAct(p, "to_chan"), amt, ppm)
 		if err != nil {
 			return fail("rebalance failed", fmt.Errorf("%v: %s", err, tail(out)))
@@ -348,7 +360,7 @@ func (e *Executor) apply(ctx context.Context, p ops.Proposal, ec EvalContext, ex
 		if err != nil {
 			return fail("loop swap not started", err)
 		}
-		_ = e.Store.UpsertLiquidityCost(ops.LiquidityCost{Ref: "loop:" + id, TS: e.now().Unix(), Kind: p.Type,
+		_, _ = e.Store.UpsertLiquidityCost(ops.LiquidityCost{Origin: originOf(p), Ref: "loop:" + id, TS: e.now().Unix(), Kind: p.Type,
 			ChanID: strAct(p, "chan_id"), AmountSat: amt, CostSat: exp, Estimated: true, Detail: "quote at start"})
 		e.ledger(p, "executed", "swap started", "swap_id="+id, amt, exp)
 		e.notify("info", "Loop swap started: "+p.ID, fmt.Sprintf("%s %d sat, expected cost %d sat, swap %s", p.Type, amt, exp, id))
@@ -367,7 +379,7 @@ func (e *Executor) apply(ctx context.Context, p ops.Proposal, ec EvalContext, ex
 		if est {
 			fee = satvb * openTxVBytes
 		}
-		_ = e.Store.UpsertLiquidityCost(ops.LiquidityCost{Ref: "open:" + txid, TS: e.now().Unix(), Kind: "open",
+		_, _ = e.Store.UpsertLiquidityCost(ops.LiquidityCost{Origin: originOf(p), Ref: "open:" + txid, TS: e.now().Unix(), Kind: "open",
 			AmountSat: amt, CostSat: fee, Estimated: est, Detail: strAct(p, "peer_pubkey")})
 		e.ledger(p, "executed", "channel funding published", "txid="+txid, amt, fee)
 		e.notify("info", "Channel opened: "+p.ID, fmt.Sprintf("%d sat to %s, txid %s", amt, strAct(p, "peer_pubkey"), txid))
@@ -381,7 +393,7 @@ func (e *Executor) apply(ctx context.Context, p ops.Proposal, ec EvalContext, ex
 		if err != nil {
 			return fail("close failed", err)
 		}
-		_ = e.Store.UpsertLiquidityCost(ops.LiquidityCost{Ref: "close:" + txid, TS: e.now().Unix(), Kind: "close",
+		_, _ = e.Store.UpsertLiquidityCost(ops.LiquidityCost{Origin: originOf(p), Ref: "close:" + txid, TS: e.now().Unix(), Kind: "close",
 			ChanID: strAct(p, "chan_id"), CostSat: satvb * closeTxVBytes, Estimated: true, Detail: "estimate"})
 		e.ledger(p, "executed", "cooperative close published", "txid="+txid, 0, satvb*closeTxVBytes)
 		e.notify("info", "Channel closed: "+p.ID, fmt.Sprintf("chan %s, txid %s", strAct(p, "chan_id"), txid))

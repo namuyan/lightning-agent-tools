@@ -62,14 +62,16 @@ func (s *Store) Migrate() error {
 			return fmt.Errorf("migrate: %w\n%s", err, stmt)
 		}
 	}
-	cols, err := s.columns("experiments")
-	if err != nil {
-		return err
-	}
-	for _, c := range experimentColumnsV2 {
-		if !cols[c.name] {
-			if _, err := s.DB.Exec(`ALTER TABLE experiments ADD COLUMN ` + c.name + ` ` + c.ddl); err != nil {
-				return fmt.Errorf("migrate experiments.%s: %w", c.name, err)
+	for _, t := range addedColumns {
+		cols, err := s.columns(t.table)
+		if err != nil {
+			return err
+		}
+		for _, c := range t.cols {
+			if !cols[c.name] {
+				if _, err := s.DB.Exec(`ALTER TABLE ` + t.table + ` ADD COLUMN ` + c.name + ` ` + c.ddl); err != nil {
+					return fmt.Errorf("migrate %s.%s: %w", t.table, c.name, err)
+				}
 			}
 		}
 	}
@@ -421,21 +423,31 @@ func (s *Store) LastPolicyChange(chanID string, includeDryRun bool) (int64, bool
 	return ts.Int64, ts.Valid
 }
 
-// BudgetTotals returns income/cost totals for the budget.
-func (s *Store) BudgetTotals() (inc30, cost30, inc90, cost90, reb24 int64, err error) {
-	err = s.DB.QueryRow(`SELECT income_30d_sat, cost_30d_sat, income_90d_sat, cost_90d_sat, rebalance_24h_sat FROM v_budget_status`).
-		Scan(&inc30, &cost30, &inc90, &cost90, &reb24)
-	return
+// BudgetTotals is the row of v_budget_status.
+type BudgetTotals struct {
+	Income30, Cost30, Income90, Cost90, Rebalance24h, OwnerCost30, OwnerCost90 int64
+}
+
+// BudgetTotals returns income/cost totals for the budget. Cost30 and
+// Rebalance24h are the agent's costs only; Cost90 is every cost.
+func (s *Store) BudgetTotals() (BudgetTotals, error) {
+	var t BudgetTotals
+	err := s.DB.QueryRow(`SELECT income_30d_sat, cost_30d_sat, income_90d_sat, cost_90d_sat, rebalance_24h_sat,
+		owner_cost_30d_sat, owner_cost_90d_sat FROM v_budget_status`).
+		Scan(&t.Income30, &t.Cost30, &t.Income90, &t.Cost90, &t.Rebalance24h, &t.OwnerCost30, &t.OwnerCost90)
+	return t, err
 }
 
 // Budget computes the liquidity budget.
 func (s *Store) Budget(margin int64) (Budget, error) {
-	i30, c30, i90, c90, r24, err := s.BudgetTotals()
+	t, err := s.BudgetTotals()
 	if err != nil {
 		return Budget{}, err
 	}
-	b := ComputeBudget(i30, c30, i90, c90, margin)
-	b.Rebalance24hSat = r24
+	b := ComputeBudget(t.Income30, t.Cost30, t.Income90, t.Cost90, margin)
+	b.Rebalance24hSat = t.Rebalance24h
+	b.OwnerSpent30dSat = t.OwnerCost30
+	b.OwnerCost90dSat = t.OwnerCost90
 	return b, nil
 }
 

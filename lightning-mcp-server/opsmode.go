@@ -492,8 +492,8 @@ func runExecute(argv []string) error {
 					fmt.Fprintf(os.Stderr, "quotes: %s %d sat: not stored: %s\n", q.Direction, q.AmountSat, q.Error)
 				}
 			}
-			fmt.Fprintf(os.Stderr, "quotes: stored %d, failed %d, skipped %d, swaps synced %d\n",
-				rep.Stored, rep.Failed, len(rep.Skipped), rep.SwapsSynced)
+			fmt.Fprintf(os.Stderr, "quotes: stored %d, failed %d, skipped %d, swaps synced %d (by the owner %d, predictions voided %d)\n",
+				rep.Stored, rep.Failed, len(rep.Skipped), rep.SwapsSynced, rep.OwnerSwaps, rep.VoidedPredictions)
 			if encErr := out.Encode(rep); encErr != nil && err == nil {
 				err = encErr
 			}
@@ -586,8 +586,8 @@ func (c commander) Status() string {
 	defer cleanup()
 	b, _ := e.Store.Budget(e.G.Limits.FixedMarginSat)
 	ps, _ := e.ListPending()
-	return fmt.Sprintf("halt=%v dry_run=%v pending_approvals=%d\nbudget: %d/%d sat used (30d), net 90d %d sat",
-		e.Halted(), e.G.DryRun, len(ps), b.Spent30dSat, b.MonthBudgetSat, b.Net90dSat)
+	return fmt.Sprintf("halt=%v dry_run=%v pending_approvals=%d\nbudget: %d/%d sat used by the agent (30d), owner %d sat (30d), net 90d %d sat",
+		e.Halted(), e.G.DryRun, len(ps), b.Spent30dSat, b.MonthBudgetSat, b.OwnerSpent30dSat, b.Net90dSat)
 }
 
 func runNotify(argv []string) error {

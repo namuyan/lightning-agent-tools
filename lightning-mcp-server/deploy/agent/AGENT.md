@@ -1,6 +1,6 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.7 (2026-12-19: per-job instructions, ops_check_fee_policy, short channel cards)
+Version: 1.8 (2026-12-20: the owner's own Loop / rebalance costs are outside your budget and void overlapping predictions)
 Read all of it at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
 **Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again.
@@ -96,7 +96,7 @@ STEP 4  ops_end_run(run_id, summary, open_items) ← always last
 |---|---|
 | `ops_get_channel(chan_id, detail)` | Card for one channel: health, flows (7d/30d), our policy and the peer's policy, balance history, recent changes, predictions, experiments, candidate actions. The default `detail: "summary"` is short (7 days, 5 entries); ask for `"full"` only when you need the longer history |
 | `ops_get_candidates(kind)` | Pre-computed candidate actions. `kind` is one of `fee` (free), `rebalance`, `loop` (cost money, need budget), `open`, `close` (weekly only, always go to the human) |
-| `ops_get_budget()` | Liquidity budget: monthly budget, spent, remaining, 90-day net |
+| `ops_get_budget()` | Liquidity budget: monthly budget, spent, remaining, 90-day net. `spent_sat` and `remaining_sat` count only actions lnops started; `owner_spent_30d_sat` / `owner_cost_90d_sat` are the owner's own Loop or rebalance costs (not your budget, but part of `net_90d_sat`) |
 | `ops_get_ledger(limit)` | Recent proposals and what happened to them (executed / dry_run / rejected + reason) |
 | `ops_query_view(view, filters, limit)` | Read a fixed data view (weekly only). Only views listed in `briefing.views` are allowed |
 | `ops_read_kb(path)` | Read a knowledge-base file (playbook, peer notes, experiment logs) |
@@ -195,6 +195,7 @@ Rules:
 - Before predicting, look at `briefing.predictions.scorecard_30d.notes` and the channel card's `predictions` (your past predictions for that channel and how they ended). Do not repeat a kind of prediction that keeps missing.
 - A `skip` may carry a prediction too: what you expect if nothing is done (for example `local_ratio at_most 0.1` on a draining channel). These are graded the same way and are the only predictions graded while the node is in dry-run.
 - A proposal that never takes effect (dry-run, rejected, error) has its prediction marked `void`. That is not counted against you.
+- When the owner moves liquidity by hand (a Loop or rebalance that lnops did not start), your predictions on those channels whose period contains that moment are marked `void` with the note `owner action during the period`. Do not treat the jump in balance as an effect of your own actions.
 
 <!-- jobs: daily,weekly -->
 ### 5.2 The free-form way (weekly job only; `experiment_stop` and `fee_policy_update` also in daily)

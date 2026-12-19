@@ -85,6 +85,10 @@ type LoopDataReport struct {
 	Failed      int               `json:"failed"`
 	Skipped     []string          `json:"skipped,omitempty"`
 	SwapsSynced int               `json:"swaps_synced"`
+	// OwnerSwaps counts synced swaps the owner ran by hand (not started by
+	// lnops); VoidedPredictions the predictions they made unmeasurable.
+	OwnerSwaps        int   `json:"owner_swaps"`
+	VoidedPredictions int64 `json:"voided_predictions"`
 }
 
 // CollectLoopData stores server terms and quotes for representative
@@ -176,10 +180,37 @@ func CollectLoopData(ctx context.Context, c *loopclient.Client, s *ops.Store, l 
 		if len(sw.OutgoingChans) > 0 {
 			chanID = sw.OutgoingChans[0]
 		}
-		if err := s.UpsertLiquidityCost(ops.LiquidityCost{Ref: "loop:" + sw.ID, TS: sw.LastUpdateNs / 1e9,
+		// Channels the swap moved: Loop Out the outgoing channels, Loop In
+		// the channels with the last hop (none known: every channel).
+		chans := sw.OutgoingChans
+		if kind == "loop_in" {
+			chans = nil
+			if sw.LastHop != "" {
+				chans, _ = s.ChannelsOfPeer(sw.LastHop)
+				if chanID == "" && len(chans) == 1 {
+					chanID = chans[0]
+				}
+			}
+		}
+		origin := ops.OriginOwner
+		if strings.HasPrefix(sw.Label, "lnops:") {
+			origin = ops.OriginAgent
+		}
+		stored, err := s.UpsertLiquidityCost(ops.LiquidityCost{Ref: "loop:" + sw.ID, TS: sw.LastUpdateNs / 1e9,
 			Kind: kind, ChanID: chanID, AmountSat: sw.AmountSat, CostSat: sw.CostSat,
-			Detail: "state=" + sw.State}); err != nil {
+			Detail: "state=" + sw.State, Origin: origin})
+		if err != nil {
 			return rep, err
+		}
+		if stored == ops.OriginOwner {
+			rep.OwnerSwaps++
+			if sw.State == "SUCCESS" {
+				n, err := s.VoidForOwnerAction(chans, sw.LastUpdateNs/1e9, "loop:"+sw.ID)
+				if err != nil {
+					return rep, err
+				}
+				rep.VoidedPredictions += n
+			}
 		}
 		rep.SwapsSynced++
 	}
