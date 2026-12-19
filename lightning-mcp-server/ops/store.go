@@ -420,8 +420,11 @@ type NodeStatus struct {
 	BlockHeight int64   `json:"block_height"`
 	NumPeers    int64   `json:"num_peers"`
 	Version     string  `json:"version"`
-	Uptime7dPct float64 `json:"uptime_7d_pct"`
-	DataStale   bool    `json:"data_stale"`
+	Uptime7dPct float64 `json:"uptime_7d_pct"` // answered getinfo, planned stops excluded
+	// SyncedUptime7dPct also requires synced_to_chain: an unsynced node
+	// answers but is useless to peers. This is the KPI (IMPL_12 §12.1).
+	SyncedUptime7dPct float64 `json:"synced_uptime_7d_pct"`
+	DataStale         bool    `json:"data_stale"`
 }
 
 // NodeStatus returns the latest node status.
@@ -443,10 +446,12 @@ func (s *Store) NodeStatus(now time.Time) (NodeStatus, error) {
 	ns.Synced = sc == 1 && sg == 1
 	ns.LastSeen = time.Unix(ts, 0).UTC().Format(time.RFC3339)
 	ns.DataStale = now.Unix()-ts > 600
-	var avg sql.NullFloat64
-	_ = s.DB.QueryRow(`SELECT AVG(online) FROM node_uptime WHERE planned=0 AND ts >= ?`,
-		now.Add(-7*24*time.Hour).Unix()).Scan(&avg)
+	var avg, synced sql.NullFloat64
+	_ = s.DB.QueryRow(`SELECT AVG(online), AVG(CASE WHEN online=1 AND synced_chain=1 THEN 1.0 ELSE 0.0 END)
+		FROM node_uptime WHERE planned=0 AND ts >= ?`,
+		now.Add(-7*24*time.Hour).Unix()).Scan(&avg, &synced)
 	ns.Uptime7dPct = round2(avg.Float64 * 100)
+	ns.SyncedUptime7dPct = round2(synced.Float64 * 100)
 	return ns, nil
 }
 
