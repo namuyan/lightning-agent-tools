@@ -262,6 +262,8 @@ type RunRecord struct {
 	EndedAt   time.Time `json:"ended_at"`
 	Summary   string    `json:"summary"`
 	OpenItems []string  `json:"open_items"`
+	// Instructions is the AGENT.md installed when the run ended.
+	Instructions *InstructionsInfo `json:"instructions,omitempty"`
 }
 
 // SaveRun stores a run record.
@@ -295,6 +297,10 @@ type Flag struct {
 	Details  string    `json:"details"`
 	Severity string    `json:"severity"`
 	Source   string    `json:"source"`
+	// ProposalID is set by the executor on "approval needed" flags; the
+	// notifier then offers approve/reject buttons on Telegram. The agent
+	// cannot set it.
+	ProposalID string `json:"proposal_id,omitempty"`
 }
 
 // SaveFlag stores a flag for the human.

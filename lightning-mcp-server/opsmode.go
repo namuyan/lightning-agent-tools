@@ -101,6 +101,7 @@ func runServe(argv []string) error {
 	enableOps := fs.Bool("ops", false, "register the ops_* tools")
 	dbPath := fs.String("ops-db", "/opt/lnops/data/ops.db", "ops.db path (opened read-only)")
 	kbDir := fs.String("kb-dir", "/opt/lnops/agent/kb", "knowledge base directory")
+	instructions := fs.String("instructions", "/opt/lnops/agent-ro/AGENT.md", "deployed AGENT.md served by ops_get_instructions (\"\" disables)")
 	queueDir := fs.String("queue-dir", "/opt/lnops/agent/proposals", "proposal queue directory")
 	stateDir := fs.String("state-dir", "", "runs/flags/alerts directory (default: <queue-dir>/../state)")
 	haltFile := fs.String("halt-file", "/opt/lnops/control/HALT", "HALT file path")
@@ -168,12 +169,18 @@ func runServe(argv []string) error {
 		opsCfg = &mcptools.Config{
 			Store: store, Queue: &ops.Queue{ProposalDir: *queueDir, StateDir: sd},
 			KB: ops.NewKB(*kbDir), Limits: g.Limits, HaltFile: *haltFile, Profile: *profile,
-			RequireApproval: remoteMode,
+			InstructionsPath: *instructions,
+			RequireApproval:  remoteMode,
 		}
 	}
 
 	newServer := func() (*mcp.Server, []string, error) {
-		server := mcp.NewServer(&mcp.Implementation{Name: cfg.ServerName + "-ops", Version: cfg.ServerVersion}, nil)
+		var opts *mcp.ServerOptions
+		if opsCfg != nil && opsCfg.InstructionsPath != "" {
+			opts = &mcp.ServerOptions{Instructions: "Lightning node operations server. At the start of every run or chat, " +
+				"call ops_get_instructions and follow the AGENT.md it returns (the owner's installed copy), then ops_get_briefing."}
+		}
+		server := mcp.NewServer(&mcp.Implementation{Name: cfg.ServerName + "-ops", Version: cfg.ServerVersion}, opts)
 		var registered []string
 		if lncManager != nil {
 			if err := lncManager.RegisterTools(server); err != nil {

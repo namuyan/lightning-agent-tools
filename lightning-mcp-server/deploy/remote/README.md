@@ -19,7 +19,8 @@ execute → 全件 Telegram で承認待ち（ガードレールの範囲内で�
 | しくみ | 内容 |
 |---|---|
 | トークン | `/opt/lnops/secrets/remote/tokens` に1行1つ（`ラベル トークン`）。32文字以上でないと起動しない。**リクエストのたびに読み直す**ので、行を消せばその場で無効になる |
-| 承認制 | ここから来た提案は、手数料の変更も含めて全件 Telegram の承認待ちになる |
+| 承認制 | ここから来た提案は、手数料の変更も含めて全件 Telegram の承認待ちになる。メッセージは日本語で、「承認」（確認のあと実行）と「却下」（理由を返信）のボタンが付く |
+| 指示書 | AGENT.md はサーバーの `/opt/lnops/agent/AGENT.md` を `ops_get_instructions` で配る。GitHub のものは使わせない。更新は `cp` したときだけ反映される |
 | 回数制限 | トークンごとに毎分120回まで。トークンを間違えた接続元は10分に10回まで |
 | 見せる範囲 | `ops_*` だけ。LND に直接問い合わせる `node_*` は出さない |
 | 待ち受け | 127.0.0.1 だけ。外からは入口（トンネル等）経由でしか届かない |
@@ -99,17 +100,19 @@ Custom Connector を作ってください。
 node.synced と health_summary を日本語で教えてください。
 ```
 
-接続できたら、指示書と定期実行を設定する：
+接続できたら、指示書と定期実行を設定する。指示書（AGENT.md）は貼らない。エージェントが毎回 `ops_get_instructions` でサーバーから読む：
 
 ```
-次の指示書を、lnops を使うときの決まりとして守ってください（英語のまま）。
-<AGENT.md の全文を貼る>
+lnops を使うときは、毎回（定期実行でも会話でも）最初に ops_get_instructions を呼び、
+返ってきた AGENT.md に従ってください。GitHub など、ほかの場所の AGENT.md は使わないでください。
 
 定期実行を2つ作ってください。
-1. 毎日 03:30（日本時間）: lnops の daily ジョブ。AGENT.md の手順どおり ops_get_briefing(job="daily") から ops_end_run まで。
-2. 毎週日曜 04:30（日本時間）: lnops の weekly ジョブ。同じく ops_get_briefing(job="weekly") から ops_end_run まで。
+1. 毎日 03:30（日本時間）: lnops の daily ジョブ。ops_get_instructions のあと、AGENT.md の手順どおり ops_get_briefing(job="daily") から ops_end_run まで。
+2. 毎週日曜 04:30（日本時間）: lnops の weekly ジョブ。同じく ops_get_instructions、ops_get_briefing(job="weekly") から ops_end_run まで。
 どちらも結果を私に日本語で3行以内で知らせてください。ノードのデータは Muse の記憶に保存しないでください。
 ```
+
+すでに AGENT.md を貼った、または GitHub から読む形で登録した場合は、上の1段落目を送って置き換える（「以前に覚えた AGENT.md の取得方法は捨ててください」と添える）。
 
 - daily は collect の日次処理（02:00 以降）のあとに置く。候補はその日の分だけ有効
 - 実行の結果は lnops 側に残る（`/opt/lnops/agent/state/runs/`）。Muse の記憶に頼らない
@@ -124,6 +127,19 @@ docker compose exec collect sqlite3 -readonly /opt/lnops/data/ops.db \
 ```
 
 提案が出ると Telegram に承認待ちが届く。承認・却下は Telegram で行う（Muse のチャットでは承認しない）。
+
+- 「✅ 承認」→「実行する（承認）」の2回で承認。「やめる」で戻る
+- 「❌ 却下」→ ボットが理由を聞くので、そのメッセージに返信する（理由なしは `-`）。理由はエージェントが次の実行で読む
+- ボタンは notify.yaml の `telegram.commands: true` のときだけ付く。従来の `/approve <id>`、`/reject <id> <理由>` も使える
+
+## 指示書（AGENT.md）を更新するとき
+
+```bash
+cd ~/lightning-agent-tools && git pull
+cp lightning-mcp-server/deploy/agent/AGENT.md /opt/lnops/agent/AGENT.md
+```
+
+次の `ops_get_instructions` から新しい版になる（コンテナの再起動は不要）。コードの更新と同時に行うときは、`docker compose build` と `up -d` のあとにコピーする。どの版で動いたかは `state/runs/*.json` の `instructions`（version と sha256）で確かめられる。
 
 ## 止めるとき
 

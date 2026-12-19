@@ -195,6 +195,9 @@ type Proposal struct {
 	Confidence     string         `json:"confidence,omitempty"`
 	Alternatives   []string       `json:"alternatives_considered,omitempty"`
 	Prediction     *Prediction    `json:"prediction,omitempty"`
+	// SummaryJA is the agent's 1-3 sentence summary in Japanese for the
+	// owner (shown on Telegram). Required from the remote endpoint.
+	SummaryJA string `json:"summary_ja,omitempty"`
 	// RequireApproval is set by the server for proposals that came in
 	// over the remote (HTTP) MCP endpoint: the executor queues them for
 	// human approval even when the guardrails would allow them.

@@ -142,6 +142,9 @@ services:
       - ${LNOPS_DIR:-/opt/lnops}/agent/proposals:/opt/lnops/agent/proposals
       - ${LNOPS_DIR:-/opt/lnops}/agent/state:/opt/lnops/agent/state
       - ${LNOPS_DIR:-/opt/lnops}/agent/kb:/opt/lnops/agent/kb
+      # AGENT.md for ops_get_instructions (the directory, so that a replaced
+      # file is seen at once).
+      - ${LNOPS_DIR:-/opt/lnops}/agent:/opt/lnops/agent-ro:ro
       - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
       - ${LNOPS_DIR:-/opt/lnops}/control:/opt/lnops/control:ro
       - ${LNOPS_DIR:-/opt/lnops}/secrets/readonly:/secrets:ro
@@ -172,6 +175,9 @@ services:
       - ${LNOPS_DIR:-/opt/lnops}/agent/proposals:/opt/lnops/agent/proposals
       - ${LNOPS_DIR:-/opt/lnops}/agent/state:/opt/lnops/agent/state
       - ${LNOPS_DIR:-/opt/lnops}/agent/kb:/opt/lnops/agent/kb
+      # AGENT.md for ops_get_instructions (the directory, so that a replaced
+      # file is seen at once).
+      - ${LNOPS_DIR:-/opt/lnops}/agent:/opt/lnops/agent-ro:ro
       - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
       - ${LNOPS_DIR:-/opt/lnops}/control:/opt/lnops/control:ro
       - ${LNOPS_DIR:-/opt/lnops}/secrets/remote:/remote:ro

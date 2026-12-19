@@ -82,6 +82,9 @@ type Message struct {
 	Severity string
 	Subject  string
 	Body     string
+	// ProposalID marks an "approval needed" message: on Telegram (with
+	// commands enabled) it gets approve/reject buttons.
+	ProposalID string
 }
 
 func rank(s string) int {
@@ -113,7 +116,11 @@ func (n *Notifier) Send(ctx context.Context, m Message) error {
 	subject := fmt.Sprintf("[lnops %s] %s", strings.ToUpper(m.Severity), m.Subject)
 	var errs []error
 	if t := n.C.Telegram; t != nil {
-		errs = append(errs, n.telegramSend(ctx, subject+"\n\n"+m.Body))
+		var markup any
+		if m.ProposalID != "" && t.Commands {
+			markup = approvalKeyboard(m.ProposalID)
+		}
+		errs = append(errs, n.telegramSendMarkup(ctx, subject+"\n\n"+m.Body, markup))
 	}
 	if s := n.C.SMTP; s != nil {
 		errs = append(errs, s.send(subject, m.Body))
@@ -133,12 +140,25 @@ func (n *Notifier) tgURL(method string) string {
 }
 
 func (n *Notifier) telegramSend(ctx context.Context, text string) error {
+	return n.telegramSendMarkup(ctx, text, nil)
+}
+
+func (n *Notifier) telegramSendMarkup(ctx context.Context, text string, markup any) error {
 	if len(text) > 4000 {
 		text = text[:4000] + "\n…"
 	}
-	body, _ := json.Marshal(map[string]any{"chat_id": n.C.Telegram.ChatID, "text": text,
-		"disable_web_page_preview": true})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.tgURL("sendMessage"), bytes.NewReader(body))
+	payload := map[string]any{"chat_id": n.C.Telegram.ChatID, "text": text,
+		"disable_web_page_preview": true}
+	if markup != nil {
+		payload["reply_markup"] = markup
+	}
+	return n.tgCall(ctx, "sendMessage", payload)
+}
+
+// tgCall posts one Bot API method with a JSON payload.
+func (n *Notifier) tgCall(ctx context.Context, method string, payload map[string]any) error {
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.tgURL(method), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -150,7 +170,7 @@ func (n *Notifier) telegramSend(ctx context.Context, text string) error {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return fmt.Errorf("telegram: HTTP %d: %s", resp.StatusCode, b)
+		return fmt.Errorf("telegram %s: HTTP %d: %s", method, resp.StatusCode, b)
 	}
 	return nil
 }

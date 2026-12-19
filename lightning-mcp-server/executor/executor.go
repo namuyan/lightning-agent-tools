@@ -84,6 +84,21 @@ func (e *Executor) notify(severity, subject, details string) {
 	}
 }
 
+// notifyApproval writes the "approval needed" flag (Japanese text). The
+// proposal id lets the notifier offer approve/reject buttons on Telegram.
+func (e *Executor) notifyApproval(p ops.Proposal, reason string) {
+	if e.Flags == nil {
+		return
+	}
+	details := ops.ApprovalTextJA(p, reason) +
+		"\n\nボタンが使えないとき: /approve " + p.ID + "　/reject " + p.ID + " <理由>" +
+		"\n（サーバーで: lnops execute approve " + p.ID + "）"
+	if _, err := e.Flags.SaveFlag(ops.Flag{TS: e.now().UTC(), Subject: "承認待ち: " + ops.ActionLabelJA(p.Type) + " " + p.ID,
+		Details: details, Severity: "warning", Source: "executor", ProposalID: p.ID}); err != nil {
+		e.logf("notify failed: %v", err)
+	}
+}
+
 // Halted reports whether the HALT file exists.
 func (e *Executor) Halted() bool {
 	if e.HaltFile == "" {
@@ -129,15 +144,6 @@ func (e *Executor) moveDone(p ops.Proposal) {
 	if err := os.Rename(src, dst); err != nil {
 		e.logf("could not move %s to done/: %v", p.ID, err)
 	}
-}
-
-func predictionLine(p ops.Proposal) string {
-	if p.Prediction == nil {
-		return ""
-	}
-	r := ops.PredictionRow{Metric: p.Prediction.Metric, Op: p.Prediction.Op, Value: p.Prediction.Value,
-		ByDays: p.Prediction.ByDays, Confidence: p.Prediction.Confidence}
-	return "\nprediction: " + r.Statement()
 }
 
 func describe(p ops.Proposal) string {
@@ -256,9 +262,7 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 			return "error"
 		}
 		e.ledger(p, "pending_approval", d.Reason, describe(p), 0, 0)
-		e.notify("warning", "Approval needed: "+p.Type+" "+p.ID,
-			fmt.Sprintf("%s\naction: %s\nrationale: %s\nexpected: %s%s\n\nApprove: execute approve %s\nReject: execute reject %s <reason>",
-				p.Type, describe(p), p.Rationale, p.ExpectedEffect, predictionLine(p), p.ID, p.ID))
+		e.notifyApproval(p, d.Reason)
 		return "pending_approval"
 	}
 	return e.apply(ctx, p, ec, execErrors)

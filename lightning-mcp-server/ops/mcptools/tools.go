@@ -35,7 +35,10 @@ type Config struct {
 	// RequireApproval marks every submitted proposal so that the executor
 	// queues it for human approval (remote/HTTP endpoint).
 	RequireApproval bool
-	Now             func() time.Time
+	// InstructionsPath is the deployed AGENT.md served by
+	// ops_get_instructions (the server's copy is authoritative).
+	InstructionsPath string
+	Now              func() time.Time
 }
 
 // Service implements the ops tools.
@@ -88,8 +91,12 @@ func str(desc string) map[string]any { return map[string]any{"type": "string", "
 // returns their names.
 func (s *Service) Register(r Registrar) []string {
 	defs := []toolDef{
+		{&mcp.Tool{Name: "ops_get_instructions",
+			Description: "CALL THIS FIRST in every run and chat session. Returns AGENT.md, your operating instructions, exactly as installed on the owner's server (version, sha256, content). Follow this copy; do not use copies from other places (e.g. GitHub).",
+			InputSchema: schema(map[string]any{})},
+			s.handleInstructions, all},
 		{&mcp.Tool{Name: "ops_get_briefing",
-			Description: "ALWAYS CALL FIRST. Returns everything for this run: node status, health summary, budget, limits, allowed_actions, an ordered todo list, experiments, pending proposals, recent results, last run summary, playbook rules.",
+			Description: "CALL RIGHT AFTER ops_get_instructions. Returns everything for this run: node status, health summary, budget, limits, allowed_actions, an ordered todo list, experiments, pending proposals, recent results, last run summary, playbook rules.",
 			InputSchema: schema(map[string]any{"job": map[string]any{"type": "string", "enum": []string{"daily", "weekly", "alert"}}}, "job")},
 			s.handleBriefing, all},
 		{&mcp.Tool{Name: "ops_end_run",
@@ -124,7 +131,7 @@ func (s *Service) Register(r Registrar) []string {
 			InputSchema: schema(map[string]any{"path": str("path relative to kb/")}, "path")},
 			s.handleReadKB, all},
 		{&mcp.Tool{Name: "ops_submit_proposal",
-			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (>=2 numbers),\"review_after_days\",\"modifications\"?,\"prediction\"}. Free form (weekly, or experiment_stop): {type,target,action,rationale,evidence,expected_effect,review_after_days,prediction}. prediction is required for accept/modify (except experiments, open, close) and optional for skip: {\"metric\": one of briefing.predictions.metrics, \"op\": \"at_least\"|\"at_most\", \"value\", \"by_days\": 1-60, \"confidence\": low|medium|high}. The code records the baseline and grades it; you never grade your own predictions.",
+			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (English, >=2 numbers),\"summary_ja\" (Japanese, 1-3 sentences for the owner; required for accept/modify on the remote server),\"review_after_days\",\"modifications\"?,\"prediction\"}. Free form (weekly, or experiment_stop): {type,target,action,rationale,summary_ja,evidence,expected_effect,review_after_days,prediction}. prediction is required for accept/modify (except experiments, open, close) and optional for skip: {\"metric\": one of briefing.predictions.metrics, \"op\": \"at_least\"|\"at_most\", \"value\", \"by_days\": 1-60, \"confidence\": low|medium|high}. The code records the baseline and grades it; you never grade your own predictions.",
 			InputSchema: schema(map[string]any{"proposal": map[string]any{"type": "object"}}, "proposal")},
 			s.handleSubmit, dw},
 		{&mcp.Tool{Name: "ops_experiment_note", Description: "Append a dated note with today's numbers to an experiment log.",
@@ -228,6 +235,7 @@ func (s *Service) handleBriefing(ctx context.Context, req *mcp.CallToolRequest) 
 	b, err := ops.BuildBriefing(ops.BriefingInput{
 		Store: s.cfg.Store, Queue: s.cfg.Queue, KB: s.cfg.KB, Job: ops.Job(job),
 		Now: s.cfg.Now(), Limits: s.cfg.Limits, Halt: s.halted(),
+		InstructionsPath: s.cfg.InstructionsPath,
 	})
 	if err != nil {
 		return fail("briefing failed: %v. Write this in open_items and call ops_end_run.", err)
@@ -236,6 +244,14 @@ func (s *Service) handleBriefing(ctx context.Context, req *mcp.CallToolRequest) 
 	s.job, s.runID, s.submitted = ops.Job(job), b.RunID, 0
 	s.mu.Unlock()
 	return okJSON(b)
+}
+
+func (s *Service) handleInstructions(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	in, err := ops.ReadInstructions(s.cfg.InstructionsPath)
+	if err != nil {
+		return fail("%v. Tell the owner; meanwhile follow the copy you already have, or do only ops_get_briefing and ops_end_run.", err)
+	}
+	return okJSON(in)
 }
 
 func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -270,7 +286,7 @@ func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*
 		return fail("open_items has %d entries; keep at most 20 short items", len(items))
 	}
 	rec := ops.RunRecord{RunID: given, Job: string(job), EndedAt: s.cfg.Now().UTC(),
-		Summary: summary, OpenItems: items}
+		Summary: summary, OpenItems: items, Instructions: ops.InstructionsInfoOf(s.cfg.InstructionsPath)}
 	if err := s.cfg.Queue.SaveRun(rec); err != nil {
 		return fail("could not save run: %v", err)
 	}
@@ -574,6 +590,9 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 			return fail("%v", err)
 		}
 		p = ops.ExpandFree(fp, s.nextID(now, fp.Type), runID, now)
+	}
+	if s.cfg.RequireApproval && p.Decision != ops.DecisionSkip && strings.TrimSpace(p.SummaryJA) == "" {
+		return fail("summary_ja is required: 1-3 sentences in Japanese for the owner, with the key numbers (shown on Telegram with the approve/reject buttons)")
 	}
 
 	warnings := []string{}

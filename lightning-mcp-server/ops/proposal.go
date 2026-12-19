@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Decisions for the short (candidate-based) proposal form.
@@ -26,6 +27,7 @@ type ShortProposal struct {
 	Modifications   map[string]any `json:"modifications,omitempty"`
 	ExperimentID    string         `json:"experiment_id,omitempty"`
 	Prediction      *Prediction    `json:"prediction,omitempty"`
+	SummaryJA       string         `json:"summary_ja,omitempty"`
 }
 
 // FreeProposal is the free-form proposal (AGENT.md §5.2, weekly job only).
@@ -41,6 +43,7 @@ type FreeProposal struct {
 	Confidence      string         `json:"confidence,omitempty"`
 	Alternatives    []string       `json:"alternatives_considered,omitempty"`
 	Prediction      *Prediction    `json:"prediction,omitempty"`
+	SummaryJA       string         `json:"summary_ja,omitempty"`
 }
 
 // ValidationError collects one-sentence, actionable error messages
@@ -74,6 +77,15 @@ func checkRationale(ve *ValidationError, r string) {
 		ve.add("rationale is too long (%d chars): keep it under 1200 characters", len(r))
 	case CountNumbers(r) < 2:
 		ve.add("rationale must include at least 2 numbers taken from the candidate or channel card")
+	}
+}
+
+// MaxSummaryJARunes caps summary_ja (the owner-facing Japanese summary).
+const MaxSummaryJARunes = 600
+
+func checkSummaryJA(ve *ValidationError, s string) {
+	if n := utf8.RuneCountInString(strings.TrimSpace(s)); n > MaxSummaryJARunes {
+		ve.add("summary_ja is too long (%d characters): keep it under %d", n, MaxSummaryJARunes)
 	}
 }
 
@@ -122,6 +134,7 @@ func ValidateShort(p ShortProposal) error {
 		ve.add("decision must be one of accept, modify, skip (got %q)", p.Decision)
 	}
 	checkRationale(ve, p.Rationale)
+	checkSummaryJA(ve, p.SummaryJA)
 	checkReview(ve, p.ReviewAfterDays, p.Decision != DecisionSkip)
 	return ve.orNil()
 }
@@ -224,6 +237,7 @@ func ExpandShort(p ShortProposal, c Candidate, id, runID string,
 		ReviewAfter:    now.UTC().AddDate(0, 0, review).Format("2006-01-02"),
 		ExperimentID:   p.ExperimentID,
 		Prediction:     p.Prediction,
+		SummaryJA:      strings.TrimSpace(p.SummaryJA),
 	}, nil
 }
 
@@ -244,6 +258,7 @@ func ValidateFree(p FreeProposal, allowed []string) error {
 		ve.add("action must be a non-empty object, e.g. {\"fee_ppm\": 300}")
 	}
 	checkRationale(ve, p.Rationale)
+	checkSummaryJA(ve, p.SummaryJA)
 	if len(p.Evidence) == 0 {
 		ve.add("evidence must list at least 1 data reference (source, chan_id, field, value)")
 	}
@@ -274,6 +289,7 @@ func ExpandFree(p FreeProposal, id, runID string, now time.Time) Proposal {
 		Confidence:     p.Confidence,
 		Alternatives:   p.Alternatives,
 		Prediction:     p.Prediction,
+		SummaryJA:      strings.TrimSpace(p.SummaryJA),
 	}
 }
 

@@ -149,8 +149,12 @@ func messageFromFile(kind, path string) (Message, error) {
 	}
 	// Agent-written text is untrusted: send it as plain text only, and say
 	// where it came from.
-	return Message{Severity: f.Severity, Subject: f.Subject,
-		Body: f.Details + "\n\n(source: " + f.Source + ")"}, nil
+	m := Message{Severity: f.Severity, Subject: f.Subject,
+		Body: f.Details + "\n\n(source: " + f.Source + ")"}
+	if f.Source == "executor" && validProposalID(f.ProposalID) {
+		m.ProposalID = f.ProposalID
+	}
+	return m, nil
 }
 
 // Run scans periodically and, if commands are enabled, long-polls Telegram.
@@ -174,21 +178,34 @@ func (w *Watcher) Run(ctx context.Context) error {
 	}
 }
 
+type tgChat struct {
+	ID int64 `json:"id"`
+}
+
+type tgMessage struct {
+	MessageID      int64      `json:"message_id"`
+	Chat           tgChat     `json:"chat"`
+	Text           string     `json:"text"`
+	ReplyToMessage *tgMessage `json:"reply_to_message"`
+}
+
+type tgCallback struct {
+	ID      string     `json:"id"`
+	Message *tgMessage `json:"message"`
+	Data    string     `json:"data"`
+}
+
 type tgUpdate struct {
-	UpdateID int64 `json:"update_id"`
-	Message  *struct {
-		Chat struct {
-			ID int64 `json:"id"`
-		} `json:"chat"`
-		Text string `json:"text"`
-	} `json:"message"`
+	UpdateID      int64       `json:"update_id"`
+	Message       *tgMessage  `json:"message"`
+	CallbackQuery *tgCallback `json:"callback_query"`
 }
 
 func (w *Watcher) telegramLoop(ctx context.Context) {
 	var offset int64
 	client := &http.Client{Timeout: 40 * time.Second}
 	for ctx.Err() == nil {
-		u := w.N.tgURL("getUpdates") + "?timeout=25&allowed_updates=" + url.QueryEscape(`["message"]`)
+		u := w.N.tgURL("getUpdates") + "?timeout=25&allowed_updates=" + url.QueryEscape(`["message","callback_query"]`)
 		if offset > 0 {
 			u += "&offset=" + strconv.FormatInt(offset, 10)
 		}
@@ -211,15 +228,31 @@ func (w *Watcher) telegramLoop(ctx context.Context) {
 		}
 		for _, up := range out.Result {
 			offset = up.UpdateID + 1
-			if up.Message == nil || up.Message.Chat.ID != w.N.C.Telegram.ChatID {
-				continue // only the configured chat may command
-			}
-			reply := w.handle(ctx, strings.TrimSpace(up.Message.Text))
-			if reply != "" {
-				if err := w.N.telegramSend(ctx, reply); err != nil {
-					w.logf("telegram reply: %v", err)
-				}
-			}
+			w.dispatch(ctx, up)
+		}
+	}
+}
+
+// dispatch handles one update. Only the configured chat may command.
+func (w *Watcher) dispatch(ctx context.Context, up tgUpdate) {
+	chat := w.N.C.Telegram.ChatID
+	if cq := up.CallbackQuery; cq != nil {
+		if cq.Message == nil || cq.Message.Chat.ID != chat {
+			return
+		}
+		w.handleCallback(ctx, cq)
+		return
+	}
+	if up.Message == nil || up.Message.Chat.ID != chat {
+		return
+	}
+	if w.handleReasonReply(ctx, up.Message) {
+		return
+	}
+	reply := w.handle(ctx, strings.TrimSpace(up.Message.Text))
+	if reply != "" {
+		if err := w.N.telegramSend(ctx, reply); err != nil {
+			w.logf("telegram reply: %v", err)
 		}
 	}
 }
@@ -266,7 +299,8 @@ func (w *Watcher) handle(ctx context.Context, text string) string {
 	case "/status":
 		return w.Cmd.Status()
 	case "/help", "/start":
-		return "/list, /approve <id>, /reject <id> <reason>, /halt [reason], /status"
+		return "/list, /approve <id>, /reject <id> <reason>, /halt [reason], /status\n" +
+			"承認待ちのメッセージには「承認」「却下」のボタンも付きます（承認は確認のあと実行、却下は理由を返信）。"
 	}
 	return "unknown command; /help"
 }

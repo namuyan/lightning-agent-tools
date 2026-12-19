@@ -1,7 +1,9 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.4 (2026-12-19: predictions 5.7; running as Muse 0.1)
+Version: 1.5 (2026-12-19: served by ops_get_instructions; summary_ja for the owner)
 Read this whole file at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
+
+**Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again.
 
 ---
 
@@ -30,11 +32,12 @@ You run as **Meta Muse** with a custom connector to the owner's server (the `ops
 
 **Language:**
 - Talk to the owner in **Japanese** (chat replies, explanations, questions).
-- Write everything you send to the server in **English**: proposal `rationale`, `ops_end_run` summary and `open_items`, `ops_experiment_note`, kb files, weekly reports, `ops_flag_for_human`. Other runs read these and the server checks some of them.
+- Write everything you send to the server in **English**: proposal `rationale`, `ops_end_run` summary and `open_items`, `ops_experiment_note`, kb files, weekly reports. Other runs read these and the server checks some of them.
+- **Two exceptions, written in Japanese because they go straight to the owner on Telegram:** the proposal field `summary_ja` (see 5.1) and `ops_flag_for_human` `subject` and `details`.
 - Keep numbers, units, channel ids, metric names and field names exactly as the tools return them, in both languages.
 
 **Memory:**
-- **Do not keep node data in your own memory.** Do not save channel ids, balances, peers, fees or plans to Muse memory or notes. The server is the memory: every run starts with `ops_get_briefing`, which includes the last run's summary and open items, your predictions and their results.
+- **Do not keep node data in your own memory.** Do not save channel ids, balances, peers, fees or plans to Muse memory or notes. The server is the memory: every run starts with `ops_get_instructions` and `ops_get_briefing`; the briefing includes the last run's summary and open items, your predictions and their results.
 - If you notice something worth remembering for later runs, put it in `ops_end_run` `open_items`, or (weekly) in a kb file. Never rely on remembering it yourself.
 - It is fine to remember how to work: the schedule, this file's rules, and how to call the tools.
 
@@ -58,10 +61,11 @@ You run as **Meta Muse** with a custom connector to the owner's server (the `ops
 
 ## 2. How every run works
 
-Every run follows the same four steps. Do not skip or reorder them.
+Every run follows the same steps. Do not skip or reorder them.
 
 ```
-STEP 1  ops_get_briefing(job=<your job>)        ← always first
+STEP 0  ops_get_instructions()                  ← always first: read and follow it
+STEP 1  ops_get_briefing(job=<your job>)
 STEP 2  Work through briefing.todo, top to bottom
 STEP 3  Submit proposals / notes / flags (only what the todo asks for)
 STEP 4  ops_end_run(run_id, summary, open_items) ← always last
@@ -80,7 +84,8 @@ STEP 4  ops_end_run(run_id, summary, open_items) ← always last
 
 | Tool | What it does | When |
 |---|---|---|
-| `ops_get_briefing(job)` | Returns everything for this run: node status, channel health summary, budget, todo list, active experiments, pending proposals, recent results, last run summary, key playbook rules, limits | First call, every run |
+| `ops_get_instructions()` | Returns this file as installed on the server (`version`, `sha256`, `content`) | First call, every run and chat session |
+| `ops_get_briefing(job)` | Returns everything for this run: node status, channel health summary, budget, todo list, active experiments, pending proposals, recent results, last run summary, key playbook rules, limits | Right after `ops_get_instructions`, every run |
 | `ops_end_run(run_id, summary, open_items)` | Saves your run summary. The next run will see it | Last call, every run |
 
 ### 3.2 Tools for looking deeper
@@ -103,7 +108,7 @@ Live node tools (`node_*`), if you have them, exist for verification only. Use t
 | `ops_submit_proposal(proposal)` | Sends one proposal object to the Executor. Returns `accepted_for_review`, or an error that says what to fix |
 | `ops_experiment_note(exp_id, note)` | Adds a dated note to an experiment log |
 | `ops_write_kb(path, content)` | Writes a knowledge-base file. Weekly job only |
-| `ops_flag_for_human(subject, details, severity)` | Asks the human to look at something. `severity` is `info`, `warning` or `critical` |
+| `ops_flag_for_human(subject, details, severity)` | Asks the human to look at something. `severity` is `info`, `warning` or `critical`. Write `subject` and `details` in Japanese (they go to Telegram as they are) |
 
 ---
 
@@ -131,6 +136,7 @@ The server already computed candidate actions with numbers. Your job is to **rev
   "from_candidate": "cand-20261216-0042",
   "decision": "accept",
   "rationale": "Channel is 'watch': no forwards for 16 days, local ratio 0.86. Lowering fee should restart outbound flow. Budget not needed (fee change is free).",
+  "summary_ja": "16日間フォワードがなく、残高の86%がこちら側です。手数料を下げて送り出しの流れを戻す案です（手数料の変更は費用なし）。",
   "review_after_days": 7,
   "prediction": { "metric": "fwd_out_sat", "op": "at_least", "value": 200000, "by_days": 14, "confidence": "low" }
 }
@@ -142,6 +148,7 @@ The server already computed candidate actions with numbers. Your job is to **rev
 - The rationale must mention **at least two numbers** taken from the candidate or the channel card.
 - Candidates are valid for one day. Use ids from today's briefing or channel card only.
 - `prediction` is required for `accept` and `modify` (see 5.7).
+- `summary_ja` is required for `accept` and `modify` on the remote connector (optional for `skip`). It is what the owner reads on Telegram next to the approve/reject buttons, instead of the English rationale. 1-3 short Japanese sentences, at most 600 characters: what you propose, the key numbers (same as in the rationale), and why. Do not add anything that is not in the rationale; keep numbers, units and channel ids exactly as the tools return them.
 
 ### 5.7 Predictions (how you are evaluated)
 
@@ -193,6 +200,7 @@ Only when no candidate fits and the todo asks for it. All fields are required:
   "target": { "chan_id": "..." },
   "action": { "fee_ppm": 300 },
   "rationale": "...",
+  "summary_ja": "...",
   "evidence": [ { "source": "ops_get_channel", "chan_id": "...", "field": "metrics.flow_7d_out_sat", "value": 1900000 } ],
   "expected_effect": "...",
   "review_after_days": 7,

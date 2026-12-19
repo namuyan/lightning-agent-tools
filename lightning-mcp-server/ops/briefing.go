@@ -46,6 +46,9 @@ type Briefing struct {
 	Views       []string           `json:"views,omitempty"`
 	KBFiles     []string           `json:"kb_files,omitempty"`
 	Warnings    []string           `json:"warnings,omitempty"`
+	// Instructions identifies the AGENT.md installed on the server. If it
+	// differs from the one you read, call ops_get_instructions again.
+	Instructions *InstructionsInfo `json:"instructions,omitempty"`
 }
 
 // BriefingInput bundles what BuildBriefing needs.
@@ -57,6 +60,8 @@ type BriefingInput struct {
 	Now    time.Time
 	Limits Limits
 	Halt   bool
+	// InstructionsPath is the deployed AGENT.md (optional).
+	InstructionsPath string
 }
 
 // NewRunID builds a run id.
@@ -106,6 +111,11 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 		RecentResults:     []any{},
 		PendingProposals:  []any{},
 		ActiveExperiments: []any{},
+		Instructions:      InstructionsInfoOf(in.InstructionsPath),
+	}
+	if b.Instructions != nil && b.Instructions.Error != "" {
+		b.Warnings = append(b.Warnings, "AGENT.md could not be read on the server ("+b.Instructions.Error+
+			"): follow the copy you have, and flag the human")
 	}
 	if in.Halt {
 		b.Warnings = append(b.Warnings, "HALT is set: do only ops_end_run with summary \"Halted by operator.\"")
