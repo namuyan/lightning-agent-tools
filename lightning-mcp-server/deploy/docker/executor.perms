@@ -1,0 +1,11 @@
+# Permissions of the restricted executor.macaroon, one per line.
+# Read by docker/setup-host.sh and node/creds-sync.sh (automatic re-bake).
+uri:/lnrpc.Lightning/GetInfo
+uri:/lnrpc.Lightning/GetChanInfo
+uri:/lnrpc.Lightning/UpdateChannelPolicy
+uri:/lnrpc.Lightning/ListPeers
+uri:/lnrpc.Lightning/GetNodeInfo
+uri:/lnrpc.Lightning/ConnectPeer
+uri:/lnrpc.Lightning/OpenChannelSync
+uri:/lnrpc.Lightning/CloseChannel
+uri:/lnrpc.Lightning/GetTransactions

@@ -56,12 +56,9 @@ exec_mac="$LNOPS_DIR/secrets/executor/executor.macaroon"
 if [ -e "$exec_mac" ]; then
   say "kept     $exec_mac"
 elif command -v lncli >/dev/null 2>&1; then
+  # shellcheck disable=SC2046
   lncli --network="$LND_NETWORK" bakemacaroon --save_to "$exec_mac" \
-    uri:/lnrpc.Lightning/GetInfo uri:/lnrpc.Lightning/GetChanInfo \
-    uri:/lnrpc.Lightning/UpdateChannelPolicy uri:/lnrpc.Lightning/ListPeers \
-    uri:/lnrpc.Lightning/GetNodeInfo uri:/lnrpc.Lightning/ConnectPeer \
-    uri:/lnrpc.Lightning/OpenChannelSync uri:/lnrpc.Lightning/CloseChannel \
-    uri:/lnrpc.Lightning/GetTransactions
+    $(grep -v '^#' "$here/executor.perms")
   say "created  $exec_mac (restricted)"
 else
   say "MISSING  $exec_mac: lncli not found; bake it as in docs/lnops.md"

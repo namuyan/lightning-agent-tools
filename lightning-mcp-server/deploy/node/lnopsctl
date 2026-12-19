@@ -9,7 +9,7 @@
 #   lnopsctl maintenance on|off  planned stop marker (watchdog and uptime ignore it)
 #
 # NAME: a unit name (lnd, lnd.service, lnops-scb.path, ...) or a short name:
-#   watchdog, scb, scb-check, or a container / compose service (collect, notify, lndg, ...).
+#   watchdog, scb, scb-check, creds, creds-check, loop-backup, or a container / compose service (collect, notify, lndg, ...).
 #
 # Config (optional): /opt/lnops/node/ctl.env
 set -eu
@@ -80,6 +80,9 @@ resolve() {
     watchdog) n=lnops-lnd-watchdog.service ;;
     scb) n=lnops-scb.service ;;
     scb-check) n=lnops-scb-check.service ;;
+    creds) n=lnops-creds.service ;;
+    creds-check) n=lnops-creds-check.service ;;
+    loop-backup) n=lnops-loop-backup.service ;;
   esac
   if command -v docker >/dev/null 2>&1; then
     c=$(docker ps -a --filter "label=com.docker.compose.service=$n" --format '{{.Names}}' 2>/dev/null | head -n1)

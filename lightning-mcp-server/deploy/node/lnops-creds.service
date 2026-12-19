@@ -1,0 +1,8 @@
+[Unit]
+Description=lnops credential sync (copy to /opt/lnops/secrets, restart containers)
+
+[Service]
+Type=oneshot
+# Let lnd/loopd finish writing the new files first.
+ExecStartPre=/bin/sleep 20
+ExecStart=@BIN@/creds-sync.sh sync

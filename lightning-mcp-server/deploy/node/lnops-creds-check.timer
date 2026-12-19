@@ -1,0 +1,10 @@
+[Unit]
+Description=lnops credential check, daily
+
+[Timer]
+OnCalendar=*-*-* 04:40
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

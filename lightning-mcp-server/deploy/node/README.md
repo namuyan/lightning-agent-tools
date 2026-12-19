@@ -2,6 +2,8 @@
 
 - `lnopsctl`：関連するサービスの一覧（`docker compose ps` のようなもの）、ログ、再起動
 - `lnd-watchdog.sh`：lnd の同期停止の自動検知と復旧
+- `creds-sync.sh`：認証情報（tls.cert・マカロン）の自動同期と、tls.cert の期限前の自動更新
+- `loop-backup.sh`：loopd の DB（スワップ中の返金に必要）を別ディスクへ世代つきで保存
 
 ## lnopsctl
 
@@ -60,3 +62,51 @@ journalctl --user -u lnops-lnd-watchdog.service -f
 ### 計画停止
 
 保守で lnd を止めるときは、先に `touch /opt/lnops/control/MAINTENANCE`、終わったら削除する。collect の稼働率の計算からも除外される。
+
+
+## 認証情報の自動同期と tls.cert の自動更新（creds-sync.sh）
+
+目的：**人が気づかないうちに、Docker 側の認証情報が古くなって数日止まる**ことをなくす。普段の作業で人の手は要らない。
+
+| いつ | 何をするか |
+|---|---|
+| `~/.lnd/tls.cert`、`readonly.macaroon`、`~/.loop/mainnet/tls.cert`、`loop.macaroon` が変わったとき（`lnops-creds.path`） | `/opt/lnops/secrets/` の該当ファイルを置き換え（0600、古いものは `~/.local/state/lnops-creds/old/` に10件）、それを使うコンテナだけ再起動し、Telegram で知らせる |
+| lnd が `executor.macaroon` を受け付けなくなったとき（マカロンの鍵が作り直された） | 同じ権限（`docker/executor.perms`）で作り直して置き換え、`execute`・`notify` を再起動 |
+| 毎日 04:40（`lnops-creds-check.timer`） | 上の同期 ＋ **コンテナが使うファイルで実際に lnd・loopd を呼んで通るか試す** ＋ 期限の確認 ＋ Loop DB のバックアップの古さの確認。結果を `OK: ...` か `PROBLEM: ...` で毎日1通送る |
+| tls.cert の期限が 21日以内になったとき | 自動で作り直す（下記） |
+
+毎日の OK が届かないこと自体も異常のしるしになる（SCB の OK と同じ考え方）。
+
+### tls.cert の自動更新の流れ（lnd）
+
+1. 前提を確認：`wallet-unlock-password-file` がある、`tls.key` がある、lnd が同期済み、`MAINTENANCE` が置かれていない（人の保守中なら翌日に回す）
+2. `MAINTENANCE` を置く（見張り役・通知・稼働率の計算から外れる）
+3. `tls.cert`・`tls.key` を退避して lnd を再起動 → lnd が新しい組を作る
+4. 新しい証明書で応答し、`synced_to_chain: true` になるまで最大20分待つ
+5. 成功：loopd と `LND_DEPENDENT_UNITS` を再起動、secrets を同期、コンテナを再起動、`MAINTENANCE` を外して通知
+6. 失敗：**古い組（まだ有効）を戻して lnd を再起動**し、通知。翌日に再挑戦。21日の猶予があるので、毎日失敗しても期限までに人が対処できる
+
+loopd も同じ流れ（loopd の再起動だけで済む）。手で今すぐ更新するときは `creds-sync.sh renew lnd` / `renew loop`。
+
+### 導入
+
+```bash
+cd ~/lightning-agent-tools/lightning-mcp-server/deploy/node
+./install.sh                                  # ファイルとユニットを配置（有効化はしない）
+vi /opt/lnops/node/creds.env                  # LND_DEPENDENT_UNITS を確認（下記）
+/opt/lnops/node/creds-sync.sh status          # 期限、同じ/違う、実際に通るか
+/opt/lnops/node/loop-backup.sh status         # DB の場所と形式、保存先
+/opt/lnops/node/creds-sync.sh test            # Telegram に届くか
+./install.sh --enable-creds                   # 有効化（Loop DB を1回保存してから）
+lnopsctl logs creds-check                     # ログ
+```
+
+**Alby Hub と LNDg**：lnd の tls.cert が変わると、起動時に証明書を読み込むアプリは再起動が要る。ユニットとして動いているなら `creds.env` の `LND_DEPENDENT_UNITS` に書く（例 `"albyhub.service lndg.service"`）。Alby Hub が証明書を**ファイルではなく設定画面に貼り付けた形で持っている**場合は、自動では直せない。その場合は `LND_CERT_FILE` 環境変数でファイルを読む形に切り替えるのが望ましい。charge-lnd は毎回ファイルを読むので対応不要。
+
+## Loop DB のバックアップ（loop-backup.sh）
+
+- 10分ごとに `loop listswaps` の内容を見て、**スワップが増えた・状態が変わったときに**保存する。変化がなくても1日1回は保存
+- SQLite（`loop_sqlite.db`、既定）は SQLite のオンラインバックアップで一貫した写しを取り、`integrity_check` で確認する。古い bbolt（`loop.db`）は2回読んで一致したときだけ採用
+- 保存先は `/srv/data/backups/loopd/`（`loop-*.db` を30世代＋`loop.db.latest`）。`~/.loop` と同じディスクなら書かずにエラー
+- DB は暗号化されていないので Telegram には送らない。エラーだけ通知し、成功は毎日の `creds OK` の「loop DB backup Nh ago」で確認できる（36時間を超えると PROBLEM）
+- 復元：loopd を止め、`~/.loop/mainnet/loop_sqlite.db`（と `-wal`・`-shm`）を退避して `loop.db.latest` を `loop_sqlite.db` として置き、loopd を起動する

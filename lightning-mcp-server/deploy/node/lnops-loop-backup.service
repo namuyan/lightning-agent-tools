@@ -1,0 +1,7 @@
+[Unit]
+Description=lnops Loop DB backup (on swap changes, at least daily)
+After=loopd.service
+
+[Service]
+Type=oneshot
+ExecStart=@BIN@/loop-backup.sh run

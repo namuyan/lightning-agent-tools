@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch lnd and loopd credentials
+
+[Path]
+PathChanged=@LND_DIR@/tls.cert
+PathChanged=@LND_DIR@/data/chain/bitcoin/@NET@/readonly.macaroon
+PathChanged=@LOOP_DIR@/@NET@/tls.cert
+PathChanged=@LOOP_DIR@/@NET@/loop.macaroon
+Unit=lnops-creds.service
+
+[Install]
+WantedBy=default.target

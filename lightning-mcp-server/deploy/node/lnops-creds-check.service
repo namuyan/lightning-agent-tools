@@ -1,0 +1,8 @@
+[Unit]
+Description=lnops credential check (live test, expiry, automatic renewal, OK message)
+After=lnd.service loopd.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=2h
+ExecStart=@BIN@/creds-sync.sh check
