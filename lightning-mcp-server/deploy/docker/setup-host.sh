@@ -34,7 +34,8 @@ mkdir -p \
   "$LNOPS_DIR/agent/proposals/done" \
   "$LNOPS_DIR/agent/state/runs" "$LNOPS_DIR/agent/state/flags" "$LNOPS_DIR/agent/state/alerts" \
   "$LNOPS_DIR/agent/kb/peers" "$LNOPS_DIR/agent/kb/experiments" "$LNOPS_DIR/agent/kb/reports/weekly" \
-  "$LNOPS_DIR/secrets/readonly" "$LNOPS_DIR/secrets/executor" "$LNOPS_DIR/secrets/loop"
+  "$LNOPS_DIR/secrets/readonly" "$LNOPS_DIR/secrets/executor" "$LNOPS_DIR/secrets/loop" \
+  "$LNOPS_DIR/secrets/remote"
 
 copy_once() { # src dst
   if [ ! -e "$2" ]; then cp "$1" "$2" && say "created  $2"; else say "kept     $2"; fi

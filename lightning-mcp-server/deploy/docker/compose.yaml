@@ -145,3 +145,33 @@ services:
       - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
       - ${LNOPS_DIR:-/opt/lnops}/control:/opt/lnops/control:ro
       - ${LNOPS_DIR:-/opt/lnops}/secrets/readonly:/secrets:ro
+
+  # Remote MCP for a cloud agent (Meta Muse custom connector), over
+  # streamable HTTP at http://${LNOPS_REMOTE_ADDR}/mcp. Listens on loopback
+  # only; publish it through a tunnel or reverse proxy with TLS. Bearer
+  # tokens come from secrets/remote/tokens (re-read on every request, so
+  # removing a line revokes it at once). Every proposal from here is queued
+  # for approval on Telegram. No node_* tools (less data leaves the host).
+  #   docker compose --profile remote up -d mcp-remote
+  mcp-remote:
+    <<: *common
+    profiles: ["remote"]
+    restart: unless-stopped
+    depends_on: [collect]
+    environment:
+      <<: *env
+    command:
+      - lnops
+      - serve
+      - --live=none
+      - --ops
+      - --http=${LNOPS_REMOTE_ADDR:-127.0.0.1:8790}
+      - --tokens-file=/remote/tokens
+    volumes:
+      - ${LNOPS_DIR:-/opt/lnops}/data:/opt/lnops/data:ro
+      - ${LNOPS_DIR:-/opt/lnops}/agent/proposals:/opt/lnops/agent/proposals
+      - ${LNOPS_DIR:-/opt/lnops}/agent/state:/opt/lnops/agent/state
+      - ${LNOPS_DIR:-/opt/lnops}/agent/kb:/opt/lnops/agent/kb
+      - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
+      - ${LNOPS_DIR:-/opt/lnops}/control:/opt/lnops/control:ro
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/remote:/remote:ro

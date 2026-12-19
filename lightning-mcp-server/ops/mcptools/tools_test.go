@@ -297,6 +297,20 @@ func TestDailyFlowEndToEnd(t *testing.T) {
 	if ps, err := rw.BuildPredictionSummary(now.Add(8 * 24 * time.Hour)); err != nil || ps.Scorecard30d.Void+ps.Scorecard30d.Overall.Graded != 2 {
 		t.Fatalf("summary: %v %+v", err, ps)
 	}
+
+	// Remote proposals: allowed by the guardrails, but queued for approval.
+	ex.Now = func() time.Time { return now.Add(48 * time.Hour) }
+	p2 := p
+	p2.ID, p2.RequireApproval, p2.Prediction = "manual-2", true, nil
+	p2.Action = map[string]any{"fee_ppm": 320.0}
+	if _, err := q.SubmitProposal(p2); err != nil {
+		t.Fatal(err)
+	}
+	node.applied = 0
+	rep, _ = ex.RunOnce(context.Background())
+	if rep.Verdicts["pending_approval"] != 1 || node.applied != 0 {
+		t.Fatalf("remote proposal must wait for approval: %+v applied=%d", rep, node.applied)
+	}
 }
 
 type fakeNode struct {

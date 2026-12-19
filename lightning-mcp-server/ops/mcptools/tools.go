@@ -32,7 +32,10 @@ type Config struct {
 	// Profile restricts the registered tools to one job (daily, weekly,
 	// alert). Empty registers everything.
 	Profile string
-	Now     func() time.Time
+	// RequireApproval marks every submitted proposal so that the executor
+	// queues it for human approval (remote/HTTP endpoint).
+	RequireApproval bool
+	Now             func() time.Time
 }
 
 // Service implements the ops tools.
@@ -598,6 +601,10 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		}
 	}
 
+	if s.cfg.RequireApproval && p.Decision != ops.DecisionSkip {
+		p.RequireApproval = true
+		warnings = append(warnings, "this endpoint queues every proposal for the owner's approval on Telegram; it is not applied until approved")
+	}
 	if _, err := s.cfg.Queue.SubmitProposal(p); err != nil {
 		return fail("could not queue proposal: %v", err)
 	}

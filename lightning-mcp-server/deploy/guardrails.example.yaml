@@ -42,6 +42,11 @@ limits:
   experiments_max_concurrent: 2
   experiment_min_days: 14
 
+  # Agent liveness. Alert (Telegram) when the agent's last finished daily / weekly run is
+  # older than this. 0 disables. Silent until the first run of each job.
+  agent_daily_max_hours: 36
+  agent_weekly_max_days: 9
+
 health:
   watch_idle_days: 14
   danger_idle_days: 30

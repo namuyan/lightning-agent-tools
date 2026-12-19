@@ -195,6 +195,10 @@ type Proposal struct {
 	Confidence     string         `json:"confidence,omitempty"`
 	Alternatives   []string       `json:"alternatives_considered,omitempty"`
 	Prediction     *Prediction    `json:"prediction,omitempty"`
+	// RequireApproval is set by the server for proposals that came in
+	// over the remote (HTTP) MCP endpoint: the executor queues them for
+	// human approval even when the guardrails would allow them.
+	RequireApproval bool `json:"require_approval,omitempty"`
 }
 
 // LedgerEntry is one row of the ledger table.

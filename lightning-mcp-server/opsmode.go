@@ -15,6 +15,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -33,6 +35,7 @@ import (
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/notify"
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops"
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops/mcptools"
+	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/remote"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
@@ -103,10 +106,18 @@ func runServe(argv []string) error {
 	haltFile := fs.String("halt-file", "/opt/lnops/control/HALT", "HALT file path")
 	guardrails := fs.String("guardrails", "/opt/lnops/config/guardrails.yaml", "guardrails.yaml (read for limits)")
 	profile := fs.String("profile", "", "restrict tools to one job: daily, weekly or alert")
+	httpAddr := fs.String("http", "", "serve MCP over streamable HTTP on this address (e.g. 127.0.0.1:8790) instead of stdio. "+
+		"Every proposal then needs human approval, and --tokens-file is required")
+	tokensFile := fs.String("tokens-file", "/secrets/remote-tokens", "with --http: bearer tokens, one per line (\"label token\"), re-read on every request")
+	perMinute := fs.Int("rate-per-minute", 120, "with --http: requests per minute per token")
 	var lf lndFlags
 	lf.register(fs)
 	if err := fs.Parse(argv); err != nil {
 		return err
+	}
+	remoteMode := *httpAddr != ""
+	if remoteMode && *live == "lnc" {
+		return fmt.Errorf("--http supports --live=grpc or --live=none")
 	}
 
 	cfg := config.LoadConfig()
@@ -117,31 +128,29 @@ func runServe(argv []string) error {
 	logging.InitContextLogger()
 	logf := stderrLogger("serve: ")
 
-	server := mcp.NewServer(&mcp.Implementation{Name: cfg.ServerName + "-ops", Version: cfg.ServerVersion}, nil)
-	var registered []string
-
+	// Shared resources; each MCP session (one per client connection in
+	// HTTP mode) gets its own server and ops service on top of them, so
+	// that the per-run state (job, run_id, proposal count) is not shared.
+	var nodeTools *nodegrpc.Tools
+	var lncManager *services.Manager
 	switch *live {
 	case "lnc":
-		m := services.NewManager(logging.Logger)
-		m.InitializeServices()
-		if err := m.RegisterTools(server); err != nil {
-			return err
-		}
-		defer m.Shutdown()
-		registered = append(registered, "lnc_*")
+		lncManager = services.NewManager(logging.Logger)
+		lncManager.InitializeServices()
+		defer lncManager.Shutdown()
 	case "grpc":
 		conn, err := nodegrpc.Dial(lf.cfg())
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
-		t := &nodegrpc.Tools{LN: lnrpc.NewLightningClient(conn)}
-		registered = append(registered, t.Register(server)...)
+		nodeTools = &nodegrpc.Tools{LN: lnrpc.NewLightningClient(conn)}
 	case "none":
 	default:
 		return fmt.Errorf("--live must be lnc, grpc or none")
 	}
 
+	var opsCfg *mcptools.Config
 	if *enableOps {
 		store, err := ops.Open(*dbPath, true)
 		if err != nil {
@@ -156,27 +165,99 @@ func runServe(argv []string) error {
 		if sd == "" {
 			sd = filepath.Join(filepath.Dir(*queueDir), "state")
 		}
-		svc, err := mcptools.New(mcptools.Config{
+		opsCfg = &mcptools.Config{
 			Store: store, Queue: &ops.Queue{ProposalDir: *queueDir, StateDir: sd},
 			KB: ops.NewKB(*kbDir), Limits: g.Limits, HaltFile: *haltFile, Profile: *profile,
-		})
-		if err != nil {
-			return err
+			RequireApproval: remoteMode,
 		}
-		registered = append(registered, svc.Register(server)...)
 	}
-	if len(registered) == 0 {
-		return fmt.Errorf("no tools registered: use --ops and/or --live")
+
+	newServer := func() (*mcp.Server, []string, error) {
+		server := mcp.NewServer(&mcp.Implementation{Name: cfg.ServerName + "-ops", Version: cfg.ServerVersion}, nil)
+		var registered []string
+		if lncManager != nil {
+			if err := lncManager.RegisterTools(server); err != nil {
+				return nil, nil, err
+			}
+			registered = append(registered, "lnc_*")
+		}
+		if nodeTools != nil {
+			registered = append(registered, nodeTools.Register(server)...)
+		}
+		if opsCfg != nil {
+			svc, err := mcptools.New(*opsCfg)
+			if err != nil {
+				return nil, nil, err
+			}
+			registered = append(registered, svc.Register(server)...)
+		}
+		if len(registered) == 0 {
+			return nil, nil, fmt.Errorf("no tools registered: use --ops and/or --live")
+		}
+		return server, registered, nil
+	}
+
+	server, registered, err := newServer()
+	if err != nil {
+		return err
 	}
 	logf("tools: %s", strings.Join(registered, ", "))
 
 	ctx, cancel := signalContext()
 	defer cancel()
-	err := server.Run(ctx, &mcp.StdioTransport{})
+	if remoteMode {
+		return serveHTTP(ctx, *httpAddr, *tokensFile, *perMinute, logf, func() *mcp.Server {
+			s, _, err := newServer()
+			if err != nil {
+				logf("could not create a session server: %v", err)
+				return nil
+			}
+			return s
+		})
+	}
+	err = server.Run(ctx, &mcp.StdioTransport{})
 	if err == context.Canceled {
 		return nil
 	}
 	return err
+}
+
+// serveHTTP serves MCP over streamable HTTP at /mcp behind token auth.
+// /healthz answers without auth (for the tunnel's health check) and says
+// nothing about the node.
+func serveHTTP(ctx context.Context, addr, tokensFile string, perMinute int,
+	logf func(string, ...any), newSession func() *mcp.Server) error {
+
+	if _, err := remote.LoadTokens(tokensFile); err != nil {
+		return fmt.Errorf("--tokens-file: %w (create it with: openssl rand -hex 32)", err)
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			logf("WARNING: listening on %s, not loopback; put it behind a tunnel or reverse proxy with TLS", addr)
+		}
+	}
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return newSession() }, nil)
+	guard := &remote.Guard{TokensFile: tokensFile, PerMinute: perMinute, Logf: logf}
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", guard.Wrap(h))
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	logf("remote MCP listening on http://%s/mcp (every proposal needs approval)", addr)
+	select {
+	case <-ctx.Done():
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return srv.Shutdown(sctx)
+	case err := <-errc:
+		if err == http.ErrServerClosed {
+			return nil
+		}
+		return err
+	}
 }
 
 // -------------------------------------------------------------- collect

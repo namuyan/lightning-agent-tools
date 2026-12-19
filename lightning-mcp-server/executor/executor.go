@@ -239,6 +239,9 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 		return "error"
 	}
 	d := e.G.EvaluateCtx(p, ec)
+	if d.Verdict == VerdictAuto && p.RequireApproval {
+		d = Decision{VerdictApproval, "remote agent: every proposal needs human approval (" + d.Reason + ")"}
+	}
 	switch d.Verdict {
 	case VerdictSkip:
 		e.ledger(p, "skipped", p.Rationale, "", 0, 0)

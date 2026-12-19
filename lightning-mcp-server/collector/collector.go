@@ -70,7 +70,7 @@ func (c *Collector) planned() bool {
 }
 
 // Jobs lists the job names accepted by RunJob.
-var Jobs = []string{"node", "channels", "htlcs", "policies", "closed", "forwards", "fees", "payments", "graph", "derive"}
+var Jobs = []string{"node", "channels", "htlcs", "policies", "closed", "forwards", "fees", "payments", "graph", "derive", "agent"}
 
 // RunJob runs one job by name.
 func (c *Collector) RunJob(ctx context.Context, name string, force bool) error {
@@ -98,6 +98,9 @@ func (c *Collector) RunJob(ctx context.Context, name string, force bool) error {
 		return c.Graph(ctx)
 	case "derive":
 		return c.Derive(ctx, force)
+	case "agent":
+		c.AgentCheck()
+		return nil
 	}
 	return fmt.Errorf("unknown job %q (want one of %s)", name, strings.Join(Jobs, ", "))
 }
@@ -121,6 +124,7 @@ func (c *Collector) Run(ctx context.Context) error {
 		{"payments", 15 * time.Minute, start},
 		{"graph", time.Hour, start.Add(time.Minute)},
 		{"derive", 10 * time.Minute, start.Add(3 * time.Minute)},
+		{"agent", 30 * time.Minute, start.Add(5 * time.Minute)},
 	}
 	go c.StreamFailedHTLCs(ctx)
 	tick := time.NewTicker(15 * time.Second)
@@ -430,6 +434,25 @@ func (c *Collector) Derive(ctx context.Context, force bool) error {
 
 // alert writes an alert file (deduplicated for 6 hours per key) and runs
 // AlertCmd.
+// AgentCheck raises agent_missed when the agent's last daily or weekly run
+// is overdue (the Muse schedule stopped or cannot reach the endpoint).
+// Nothing is raised before the agent ever finished a run.
+func (c *Collector) AgentCheck() {
+	now := c.now()
+	checks := []struct {
+		job string
+		max time.Duration
+	}{
+		{"daily", time.Duration(c.Limits.AgentDailyMaxHours) * time.Hour},
+		{"weekly", time.Duration(c.Limits.AgentWeeklyMaxDays) * 24 * time.Hour},
+	}
+	for _, ch := range checks {
+		if late, msg := ops.AgentOverdue(c.Queue.LastRun(ch.job), now, ch.max); late {
+			c.alert("agent_missed:"+ch.job, "agent_missed", "", msg, map[string]any{"job": ch.job})
+		}
+	}
+}
+
 func (c *Collector) alert(key, kind, chanID, msg string, data map[string]any) {
 	now := c.now()
 	mk := "alert:" + key

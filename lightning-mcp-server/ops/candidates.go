@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"time"
 )
 
 // Limits are the agent-facing limits. The Executor enforces its own copy
@@ -44,6 +45,12 @@ type Limits struct {
 	// Experiments (PROJECT.md §7).
 	ExperimentsMaxConcurrent int `json:"experiments_max_concurrent" yaml:"experiments_max_concurrent"`
 	ExperimentMinDays        int `json:"experiment_min_days" yaml:"experiment_min_days"`
+
+	// Agent liveness: alert when the last finished daily / weekly run
+	// (ops_end_run) is older than this. 0 disables the check. No alert is
+	// raised before the first run of that job ever finished.
+	AgentDailyMaxHours int `json:"agent_daily_max_hours" yaml:"agent_daily_max_hours"`
+	AgentWeeklyMaxDays int `json:"agent_weekly_max_days" yaml:"agent_weekly_max_days"`
 }
 
 // DefaultLimits returns the initial values from PROJECT.md §6.2.
@@ -79,7 +86,25 @@ func DefaultLimits() Limits {
 
 		ExperimentsMaxConcurrent: 2,
 		ExperimentMinDays:        14,
+
+		AgentDailyMaxHours: 36,
+		AgentWeeklyMaxDays: 9,
 	}
+}
+
+// AgentOverdue reports whether the agent's last finished run of a job is
+// older than allowed. It returns false while the job never ran (the agent
+// is not set up yet) or the check is disabled (max <= 0).
+func AgentOverdue(last *RunRecord, now time.Time, max time.Duration) (bool, string) {
+	if last == nil || max <= 0 {
+		return false, ""
+	}
+	age := now.Sub(last.EndedAt)
+	if age <= max {
+		return false, ""
+	}
+	return true, fmt.Sprintf("agent %s run has not finished for %.0f h (last %s, limit %.0f h): check the Muse schedule and the remote MCP endpoint",
+		last.Job, age.Hours(), last.EndedAt.UTC().Format("2006-01-02 15:04 UTC"), max.Hours())
 }
 
 // MaxProposals returns the per-run proposal limit for a job.
