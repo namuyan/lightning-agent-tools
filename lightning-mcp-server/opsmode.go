@@ -344,6 +344,7 @@ func runCollect(argv []string) error {
 type execFlags struct {
 	dbPath, queueDir, approvals, haltFile, guardrails, stateDir string
 	loopURL, loopCert, loopMac                                  string
+	feePolicyFile, maintenance, chargeLnd, feeAt                string
 	forceDry                                                    bool
 	lnd                                                         lndFlags
 }
@@ -359,6 +360,10 @@ func (f *execFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.loopCert, "loop-tlscert", "", "loopd tls.cert (enables Loop)")
 	fs.StringVar(&f.loopMac, "loop-macaroon", "", "loopd loop.macaroon (enables Loop)")
 	fs.BoolVar(&f.forceDry, "dry-run", false, "force dry-run regardless of guardrails.yaml")
+	fs.StringVar(&f.feePolicyFile, "fee-policy-file", "/opt/lnops/approvals/fee_policy.json", "approved fee policy (written on approval)")
+	fs.StringVar(&f.maintenance, "maintenance-file", "/opt/lnops/control/MAINTENANCE", "fee-policy runs are skipped while this file exists")
+	fs.StringVar(&f.chargeLnd, "charge-lnd", "charge-lnd", "charge-lnd program")
+	fs.StringVar(&f.feeAt, "at", "01:00,09:00,17:00", "fee-policy schedule: local run times (HH:MM, comma separated)")
 	f.lnd.register(fs)
 }
 
@@ -385,6 +390,7 @@ func (f *execFlags) build(withNode bool) (*executor.Executor, func(), error) {
 		G: g, Store: store, Queue: &ops.Queue{ProposalDir: f.queueDir},
 		Flags:        &ops.Queue{StateDir: f.stateDir},
 		ApprovalsDir: f.approvals, HaltFile: f.haltFile, Logf: stderrLogger("execute: "),
+		FeePolicyFile: f.feePolicyFile,
 	}
 	if len(g.RebalanceCmd) > 0 {
 		e.Rebalancer = &executor.CmdRebalancer{Args: g.RebalanceCmd}
@@ -423,7 +429,7 @@ func runExecute(argv []string) error {
 	var f execFlags
 	f.register(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: execute [flags] run | list | approve <id> | reject <id> <reason...> | quotes | ab-assign | ab-sync")
+		fmt.Fprintln(os.Stderr, "usage: execute [flags] run | list | approve <id> | reject <id> <reason...> | quotes | ab-assign | ab-sync | fee-policy run|schedule|show|render|propose <file>")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(argv); err != nil {
@@ -434,7 +440,8 @@ func runExecute(argv []string) error {
 		fs.Usage()
 		return fmt.Errorf("missing command")
 	}
-	needNode := rest[0] == "run" || rest[0] == "approve"
+	needNode := rest[0] == "run" || rest[0] == "approve" ||
+		(rest[0] == "fee-policy" && len(rest) > 1 && (rest[1] == "run" || rest[1] == "schedule"))
 	e, cleanup, err := f.build(needNode)
 	if err != nil {
 		return err
@@ -495,6 +502,8 @@ func runExecute(argv []string) error {
 			err = fmt.Errorf("no Loop quote could be stored (%d failed)", rep.Failed)
 		}
 		return err
+	case "fee-policy":
+		return runFeePolicy(e, &f, rest[1:], out)
 	case "ab-assign":
 		as, err := executor.AssignAB(e.Store, time.Now())
 		if err != nil {

@@ -21,6 +21,11 @@ type Limits struct {
 	MinChangeHours     int   `json:"min_change_interval_hours" yaml:"min_change_interval_hours"`
 	FixedMarginSat     int64 `json:"fixed_margin_sat" yaml:"fixed_margin_sat"`
 
+	// FeePolicyActive is set by the collector when a fee policy is
+	// approved: charge-lnd then owns the fees, and no fee_update candidates
+	// are made (IMPL 17). Not read from guardrails.yaml.
+	FeePolicyActive bool `json:"-" yaml:"-"`
+
 	// Circular rebalance (PROJECT.md §6.2): cost per rebalance <= target
 	// channel fee ppm x RebalanceFeeFactor, plus a 24 h spend cap.
 	RebalanceFeeFactor      float64 `json:"rebalance_fee_factor" yaml:"rebalance_fee_factor"`
@@ -174,6 +179,9 @@ func GenerateFeeCandidates(date string, metrics []ChannelMetrics,
 	var out []Candidate
 	seq := 0
 	add := func(c Candidate) {
+		if l.FeePolicyActive && c.Type == ActionFeeUpdate {
+			return // charge-lnd sets the fees
+		}
 		seq++
 		c.ID = fmt.Sprintf("cand-%s-%04d", compactDate(date), seq)
 		c.Date = date

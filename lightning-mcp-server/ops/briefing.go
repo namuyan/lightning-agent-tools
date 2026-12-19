@@ -75,7 +75,7 @@ func AllowedActions(job Job, b Budget) []string {
 	case JobAlert:
 		return []string{}
 	}
-	acts := []string{ActionFeeUpdate, ActionInboundFeeUpdate, ActionMaxHTLCUpdate, ActionExperimentStop}
+	acts := []string{ActionFeeUpdate, ActionInboundFeeUpdate, ActionMaxHTLCUpdate, ActionExperimentStop, ActionFeePolicyUpdate}
 	if b.RemainingSat > 0 {
 		acts = append(acts, ActionRebalance, ActionLoopOut, ActionLoopIn)
 	}
@@ -279,6 +279,8 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 			add(TodoItem{Kind: "review_open_close", CandidateIDs: paid,
 				Note: "open/close candidates always go to the human: accept only with payback days and budget impact in the rationale, otherwise skip"})
 		}
+		add(TodoItem{Kind: "fee_policy_review",
+			Note: "call ops_get_fee_policy: see which band each channel is in, what charge-lnd changed (last_run) and how flows and your predictions went this week. Propose one fee_policy_update only if the data supports a change; keep changes small"})
 		add(TodoItem{Kind: "prediction_review",
 			Note: "read briefing.predictions: copy scorecard_30d overall and every note into the weekly report, and for each missed prediction in recent_graded write one sentence on what you misjudged"})
 		add(TodoItem{Kind: "playbook_review", Path: "playbook.md",

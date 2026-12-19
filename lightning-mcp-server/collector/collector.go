@@ -411,7 +411,13 @@ func (c *Collector) Derive(ctx context.Context, force bool) error {
 			return nil
 		}
 	}
-	res, err := c.Store.Derive(now, date, c.Health, c.Limits, force)
+	l := c.Limits
+	if c.Queue != nil && c.Queue.StateDir != "" {
+		if _, err := os.Stat(ops.FeePolicyStatePath(c.Queue.StateDir)); err == nil {
+			l.FeePolicyActive = true
+		}
+	}
+	res, err := c.Store.Derive(now, date, c.Health, l, force)
 	if err != nil {
 		return err
 	}

@@ -101,6 +101,50 @@ services:
       - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
       - ${LNOPS_DIR:-/opt/lnops}/secrets/loop:/loop:ro
 
+  # Fee policy (IMPL 17): renders the approved band table into a charge-lnd
+  # config and runs charge-lnd at fixed local times (default 01:00, 09:00,
+  # 17:00; LNOPS_FEEPOLICY_AT). Skips while HALT or MAINTENANCE is set or lnd
+  # is not synced; with dry-run, charge-lnd only reports. Does nothing until
+  # a policy is approved. Uses the executor macaroon (no payments).
+  #   docker compose exec feepolicy lnops execute fee-policy show
+  feepolicy:
+    image: lnops-feepolicy:local
+    pull_policy: never
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+      target: feepolicy
+    network_mode: host
+    user: "${LNOPS_UID:-1000}:${LNOPS_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    restart: unless-stopped
+    depends_on: [collect]
+    environment:
+      <<: *env
+      HOME: /tmp
+      LND_TLS_CERT: /secrets/tls.cert
+      LND_MACAROON: /secrets/executor.macaroon
+      LNOPS_FORCE_DRY_RUN: ${LNOPS_FORCE_DRY_RUN:-1}
+    command: ["lnops", "execute", "fee-policy", "schedule", "--at=${LNOPS_FEEPOLICY_AT:-01:00,09:00,17:00}"]
+    volumes:
+      - ${LNOPS_DIR:-/opt/lnops}/data:/opt/lnops/data
+      - ${LNOPS_DIR:-/opt/lnops}/agent/proposals:/opt/lnops/agent/proposals
+      - ${LNOPS_DIR:-/opt/lnops}/agent/state:/opt/lnops/agent/state
+      - ${LNOPS_DIR:-/opt/lnops}/approvals:/opt/lnops/approvals
+      - ${LNOPS_DIR:-/opt/lnops}/control:/opt/lnops/control:ro
+      - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/executor:/secrets:ro
+
   # Telegram / e-mail / webhook notifications and optional Telegram commands.
   notify:
     <<: *common

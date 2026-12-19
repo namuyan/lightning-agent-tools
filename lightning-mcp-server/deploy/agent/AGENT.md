@@ -1,6 +1,6 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.5 (2026-12-19: served by ops_get_instructions; summary_ja for the owner)
+Version: 1.6 (2026-12-19: fee policy for charge-lnd, 5.8; risk levels)
 Read this whole file at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
 **Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again.
@@ -98,6 +98,7 @@ STEP 4  ops_end_run(run_id, summary, open_items) ← always last
 | `ops_get_ledger(limit)` | Recent proposals and what happened to them (executed / dry_run / rejected + reason) |
 | `ops_query_view(view, filters, limit)` | Read a fixed data view (weekly only). Only views listed in `briefing.views` are allowed |
 | `ops_read_kb(path)` | Read a knowledge-base file (playbook, peer notes, experiment logs) |
+| `ops_get_fee_policy()` | The fee policy (band table) that charge-lnd applies, which band each channel is in now and the fee it gives, the last charge-lnd run (see 5.8) |
 
 Live node tools (`node_*`), if you have them, exist for verification only. Use them only if the briefing data looks wrong or stale. The remote connector (Muse) does not offer them.
 
@@ -190,7 +191,7 @@ Rules:
 - A `skip` may carry a prediction too: what you expect if nothing is done (for example `local_ratio at_most 0.1` on a draining channel). These are graded the same way and are the only predictions graded while the node is in dry-run.
 - A proposal that never takes effect (dry-run, rejected, error) has its prediction marked `void`. That is not counted against you.
 
-### 5.2 The free-form way (weekly job only; `experiment_stop` also in daily)
+### 5.2 The free-form way (weekly job only; `experiment_stop` and `fee_policy_update` also in daily)
 
 Only when no candidate fits and the todo asks for it. All fields are required:
 
@@ -210,13 +211,48 @@ Only when no candidate fits and the todo asks for it. All fields are required:
 
 `prediction` is required except for `experiment_start`, `experiment_stop`, `open_channel` and `close_channel` (see 5.7). Allowed `type` values are listed in the briefing under `allowed_actions`.
 
+### 5.8 Fee policy (charge-lnd)
+
+Outbound fees are set by **charge-lnd** three times a day (01:00, 09:00, 17:00 local time) from a **band table** that the owner approved. You do not change single fees; you review the table and, when the data supports it, propose a new one. When a table is active there are no `fee_update` candidates.
+
+Why bands: a channel can be drained in about 20 minutes, much faster than any proposal can be approved. What protects it is a fee that is already high enough while our side still has liquidity. Once a channel is empty, a low fee no longer matters much.
+
+The table (free-form proposal, daily or weekly; always approved by the owner):
+
+```json
+{
+  "type": "fee_policy_update",
+  "target": {},
+  "action": { "policy": {
+    "bands": [
+      { "name": "empty", "max_local_balance_sat": 100000, "fee_ppm": 6000 },
+      { "name": "full",  "min_ratio": 0.9, "fee_ppm": 100 }
+    ],
+    "default": { "strategy": "proportional", "min_fee_ppm": 2500, "max_fee_ppm": 3000 },
+    "overrides": [ { "chan_id": "...", "fee_ppm": 5000 } ],
+    "min_fee_ppm_delta": 100
+  } },
+  "rationale": "English, with numbers", "summary_ja": "日本語の要約",
+  "evidence": [ ... ], "expected_effect": "...", "review_after_days": 7,
+  "prediction": { "chan_id": "...", "metric": "local_ratio", "op": "at_least", "value": 0.1, "by_days": 7, "confidence": "low" }
+}
+```
+
+- Bands are checked top to bottom; the first match wins. Overrides come before bands; `default` catches the rest.
+- Conditions: `min_ratio` / `max_ratio` (our side ÷ (our + their side), 0 to 1) and `min_local_balance_sat` / `max_local_balance_sat`. A band needs at least one.
+- Fees: `fee_ppm` (fixed), or `"strategy": "proportional"` with `min_fee_ppm` and `max_fee_ppm` (higher as our side empties: min + (1 - ratio) × (max - min)).
+- Absolute limits (the server refuses otherwise): every fee within `fee_min_ppm`..`fee_max_ppm`, at most 8 bands, names of lowercase letters, digits and `-`, `min_fee_ppm_delta` 50 to 2000, overrides only for our open channels. Base fee is always 0; inbound fees are not touched.
+- The submit result has a `simulation` (each channel's band and fee on today's balances) and a `risk` level. Guide limits: the largest simulated fee change (vs `fee_step_max_pct`) and the time since the last table change (vs `min_change_interval_hours`). Above them is allowed but shown to the owner as 🟡 or 🔴; prefer small steps.
+- Change the table rarely (about once a week, in the weekly `fee_policy_review` item). Each change resets what the predictions can teach.
+- The prediction names one channel (`chan_id`) the change is mainly for.
+
 ### 5.3 How to choose between actions for an unbalanced channel
 
 Always prefer the cheapest action that can work:
 
 | Order | Action | Use when |
 |---|---|---|
-| 1 | Fee change (including inbound discount) | Almost always try this first. It costs nothing |
+| 1 | Fee change (including inbound discount) | Almost always try this first. It costs nothing. With an active fee policy, outbound fees come from the table (5.8) |
 | 2 | Circular rebalance | The candidate shows `cost_ppm < earn_ppm` and budget remains |
 | 3 | Loop Out / Loop In | Candidate shows Loop is cheaper than rebalance, and budget remains |
 | 4 | Do nothing | Channel is idle and unimportant, or budget is used up |
@@ -278,9 +314,10 @@ Goal: judge experiments, update knowledge, plan next week.
 4. For the `playbook_review` item: apart from the prediction rules of step 3, update `playbook.md` only from concluded experiments. Each rule must have a confidence (`low` / `medium` / `high`) and the experiment IDs that support it. Never raise a rule to `high` from a single experiment.
 5. For each `postmortem` item: write or update the peer note at the item's `path` (peer files are named by pubkey prefix, never by alias). Say why the peer most likely closed the channel, using numbers from the ledger and views.
 6. For the `review_open_close` item, review its `open` / `close` candidates. Open and close proposals always go to the human; accept only with a rationale that states payback days (or idle days for closes) and budget impact. `graph_exploratory` opens have no demand evidence: skip them unless the playbook supports them.
-7. Propose at most one new experiment, using `kb/experiments/TEMPLATE.md`. One variable only.
-8. Write the weekly report to the path in the `weekly_report` item.
-9. `ops_end_run`.
+7. For the `fee_policy_review` item: call `ops_get_fee_policy`, compare each band with this week's flows, drains and predictions, and propose at most one `fee_policy_update` if the data supports it (otherwise say why not in the summary).
+8. Propose at most one new experiment, using `kb/experiments/TEMPLATE.md`. One variable only.
+9. Write the weekly report to the path in the `weekly_report` item.
+10. `ops_end_run`.
 
 ### 6.3 `alert` — something just happened
 

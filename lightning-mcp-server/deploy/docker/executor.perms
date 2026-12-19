@@ -9,3 +9,7 @@ uri:/lnrpc.Lightning/ConnectPeer
 uri:/lnrpc.Lightning/OpenChannelSync
 uri:/lnrpc.Lightning/CloseChannel
 uri:/lnrpc.Lightning/GetTransactions
+# charge-lnd (fee policy runs, IMPL 17): read-only calls it makes.
+uri:/lnrpc.Lightning/ListChannels
+uri:/lnrpc.Lightning/ForwardingHistory
+uri:/lnrpc.Lightning/DescribeGraph

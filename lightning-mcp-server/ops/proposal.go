@@ -247,7 +247,13 @@ func ValidateFree(p FreeProposal, allowed []string) error {
 	if !contains(allowed, p.Type) {
 		ve.add("type %q is not allowed in this run (allowed: %s)", p.Type, strings.Join(allowed, ", "))
 	}
-	needsChan := p.Type != ActionOpenChannel && p.Type != ActionExperimentStart && p.Type != ActionExperimentStop
+	needsChan := p.Type != ActionOpenChannel && p.Type != ActionExperimentStart && p.Type != ActionExperimentStop &&
+		p.Type != ActionFeePolicyUpdate
+	if p.Type == ActionFeePolicyUpdate {
+		if _, ok := p.Action["policy"]; !ok || len(p.Action) != 1 {
+			ve.add("fee_policy_update needs action {\"policy\": {...}} and nothing else")
+		}
+	}
 	if needsChan && p.Target.ChanID == "" {
 		ve.add("target.chan_id is required for type %q", p.Type)
 	}
@@ -353,6 +359,8 @@ func ProposalIDPrefix(t string) string {
 		return "exs"
 	case ActionExperimentStop:
 		return "ext"
+	case ActionFeePolicyUpdate:
+		return "fpl"
 	}
 	return "prp"
 }

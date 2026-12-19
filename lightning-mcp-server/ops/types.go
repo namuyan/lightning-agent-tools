@@ -64,6 +64,9 @@ const (
 	ActionCloseChannel     = "close_channel"
 	ActionExperimentStart  = "experiment_start"
 	ActionExperimentStop   = "experiment_stop"
+	// ActionFeePolicyUpdate replaces the fee policy (the band table that
+	// charge-lnd applies, IMPL 17). Always needs the owner's approval.
+	ActionFeePolicyUpdate = "fee_policy_update"
 )
 
 // AllActions lists every action type the system knows about.
@@ -71,6 +74,7 @@ var AllActions = []string{
 	ActionFeeUpdate, ActionInboundFeeUpdate, ActionMaxHTLCUpdate,
 	ActionRebalance, ActionLoopOut, ActionLoopIn, ActionOpenChannel,
 	ActionCloseChannel, ActionExperimentStart, ActionExperimentStop,
+	ActionFeePolicyUpdate,
 }
 
 // ChannelMetrics is the per-channel input to health scoring and candidate

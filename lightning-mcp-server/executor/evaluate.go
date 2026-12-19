@@ -36,6 +36,12 @@ type EvalContext struct {
 	// the owner approves. The result then carries a risk level instead of a
 	// rejection. Absolute limits are unaffected.
 	Advisory bool
+
+	// Fee policy proposals: our channels (latest snapshot), the sha of the
+	// stored policy ("none" if there is none) and when it was last applied.
+	FeeChannels        []ops.FeeChannel
+	FeePolicySHA       string
+	FeePolicyChangedAt time.Time
 }
 
 // Evaluate is the policy-only shorthand used by older callers and tests.
@@ -103,6 +109,11 @@ func (g Guardrails) EvaluateRisk(p ops.Proposal, ec EvalContext) (Decision, ops.
 	}
 	if err := ops.ValidateFull(p); err != nil {
 		return reject("schema: %s", err), risk
+	}
+	if p.Type == ops.ActionFeePolicyUpdate {
+		// Always enabled and always approved by the owner (IMPL 17).
+		d, _, _ := g.evalFeePolicy(p, ec, &risk)
+		return d, risk
 	}
 	if !has(g.ApprovalActions, p.Type) && !has(g.AutoActions, p.Type) {
 		return reject("type %s is not enabled", p.Type), risk

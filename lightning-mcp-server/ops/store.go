@@ -234,6 +234,33 @@ func samePolicy(a, b Policy) bool {
 		a.TimeLockDelta == b.TimeLockDelta
 }
 
+// FeeChannels returns our open channels (latest snapshot) with our current
+// fee; A/B group A channels are marked as ignored.
+func (s *Store) FeeChannels() ([]FeeChannel, error) {
+	chans, err := s.LatestChannels()
+	if err != nil {
+		return nil, err
+	}
+	ab, _ := s.ABGroups()
+	out := make([]FeeChannel, 0, len(chans))
+	for _, c := range chans {
+		f := FeeChannel{ChanID: c.ChanID, CapacitySat: c.CapacitySat, LocalSat: c.LocalSat,
+			RemoteSat: c.RemoteSat, Ignore: ab[c.ChanID].Group == "A"}
+		if lp, ok := s.LatestPolicy(c.ChanID, "local"); ok {
+			f.FeePPM = lp.FeePPM
+		}
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// LastFeePolicyChange returns when the last fee policy was applied.
+func (s *Store) LastFeePolicyChange() (int64, bool) {
+	var ts sql.NullInt64
+	_ = s.DB.QueryRow(`SELECT MAX(ts) FROM ledger WHERE type='fee_policy_update' AND verdict='executed'`).Scan(&ts)
+	return ts.Int64, ts.Valid
+}
+
 // LatestPolicy returns the newest policy row for one side.
 func (s *Store) LatestPolicy(chanID, side string) (Policy, bool) {
 	h, err := s.PolicyHistory(chanID, side, 1)

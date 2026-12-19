@@ -161,7 +161,7 @@ rebake_executor() {
      lnc "$tmp" "$LND_DIR/tls.cert" getinfo >/dev/null 2>&1; then
     install_file "$tmp" "$dst"; rm -f "$tmp"
     CHANGED="$CHANGED executor/executor.macaroon(re-baked)"
-    add_restart execute notify
+    add_restart execute notify feepolicy
     return 0
   fi
   rm -f "$tmp"
@@ -174,7 +174,7 @@ do_sync() {
   RESTART=""; CHANGED=""
   copy_if_changed "$LND_DIR/tls.cert"           "$S/readonly/tls.cert"          collect
   copy_if_changed "$macdir/readonly.macaroon"   "$S/readonly/readonly.macaroon" collect
-  copy_if_changed "$LND_DIR/tls.cert"           "$S/executor/tls.cert"          execute notify
+  copy_if_changed "$LND_DIR/tls.cert"           "$S/executor/tls.cert"          execute notify feepolicy
   if loop_present; then
     copy_if_changed "$loopnet/tls.cert"         "$S/loop/tls.cert"              execute quotes notify
     copy_if_changed "$loopnet/loop.macaroon"    "$S/loop/loop.macaroon"         execute quotes notify

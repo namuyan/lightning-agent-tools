@@ -48,8 +48,10 @@ type Executor struct {
 	// Flags, when set, receives notifications for the human (written into
 	// <state>/flags, picked up by `notify watch`).
 	Flags *ops.Queue
-	Now   func() time.Time
-	Logf  func(format string, a ...any)
+	// FeePolicyFile is where the approved fee policy is stored (IMPL 17).
+	FeePolicyFile string
+	Now           func() time.Time
+	Logf          func(format string, a ...any)
 }
 
 // Report summarises one run.
@@ -94,6 +96,19 @@ func (e *Executor) notifyApproval(p ops.Proposal, reason string, risk ops.Risk) 
 		"\n\nボタンが使えないとき: /approve " + p.ID + "　/reject " + p.ID + " <理由>" +
 		"\n（サーバーで: lnops execute approve " + p.ID + "）"
 	if _, err := e.Flags.SaveFlag(ops.Flag{TS: e.now().UTC(), Subject: "承認待ち: " + ops.ActionLabelJA(p.Type) + " " + p.ID,
+		Details: details, Severity: "warning", Source: "executor", ProposalID: p.ID}); err != nil {
+		e.logf("notify failed: %v", err)
+	}
+}
+
+// notifyFeePolicyApproval is notifyApproval for fee policy proposals.
+func (e *Executor) notifyFeePolicyApproval(p ops.Proposal, pol ops.FeePolicy, sims []ops.FeeSim, risk ops.Risk, reason string) {
+	if e.Flags == nil {
+		return
+	}
+	details := FeePolicyApprovalTextJA(p, pol, sims, risk, reason) +
+		"\n\nボタンが使えないとき: /approve " + p.ID + "　/reject " + p.ID + " <理由>"
+	if _, err := e.Flags.SaveFlag(ops.Flag{TS: e.now().UTC(), Subject: "承認待ち: 手数料の表 " + p.ID,
 		Details: details, Severity: "warning", Source: "executor", ProposalID: p.ID}); err != nil {
 		e.logf("notify failed: %v", err)
 	}
@@ -156,6 +171,9 @@ func (e *Executor) context(ctx context.Context, p ops.Proposal) (EvalContext, er
 	ec := EvalContext{Now: e.now()}
 	if p.Decision == ops.DecisionSkip {
 		return ec, nil
+	}
+	if p.Type == ops.ActionFeePolicyUpdate {
+		return ec, e.feePolicyContext(&ec)
 	}
 	chanID := ChanOf(p)
 	var err error
@@ -262,6 +280,12 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 			e.ledger(p, "error", "could not queue for approval", err.Error(), 0, 0)
 			return "error"
 		}
+		if p.Type == ops.ActionFeePolicyUpdate {
+			_, pol, sims := e.G.evalFeePolicy(p, ec, &ops.Risk{})
+			e.ledger(p, "pending_approval", d.Reason, "policy "+pol.SHA()+" | "+risk.Text(), 0, 0)
+			e.notifyFeePolicyApproval(p, pol, sims, risk, d.Reason)
+			return "pending_approval"
+		}
 		e.ledger(p, "pending_approval", d.Reason, describe(p)+" | "+risk.Text(), 0, 0)
 		e.notifyApproval(p, d.Reason, risk)
 		return "pending_approval"
@@ -271,6 +295,9 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 
 // apply executes an approved-or-automatic proposal (or records a dry run).
 func (e *Executor) apply(ctx context.Context, p ops.Proposal, ec EvalContext, execErrors *int) string {
+	if p.Type == ops.ActionFeePolicyUpdate {
+		return e.applyFeePolicy(p)
+	}
 	if e.G.DryRun {
 		e.ledger(p, "dry_run", "within guardrails (dry-run, not applied)", e.before(ec)+" → "+describe(p), 0, 0)
 		return "dry_run"

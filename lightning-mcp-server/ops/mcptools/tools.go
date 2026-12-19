@@ -115,6 +115,9 @@ func (s *Service) Register(r Registrar) []string {
 			Description: "Pre-computed candidate actions with numbers. kind: fee, rebalance, loop (daily and weekly), open, close (weekly only).",
 			InputSchema: schema(map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"fee", "rebalance", "loop", "open", "close"}}}, "kind")},
 			s.handleCandidates, dw},
+		{&mcp.Tool{Name: "ops_get_fee_policy",
+			Description: "The fee policy: the band table that charge-lnd applies three times a day (active or not, the table, when it was approved), which band each channel is in now with the fee the table gives (simulation on the latest balances), and the last charge-lnd run.",
+			InputSchema: schema(map[string]any{})}, s.handleFeePolicy, all},
 		{&mcp.Tool{Name: "ops_get_budget", Description: "Liquidity budget: monthly budget, spent, remaining, 90-day net.",
 			InputSchema: schema(map[string]any{})}, s.handleBudget, all},
 		{&mcp.Tool{Name: "ops_get_ledger", Description: "Recent proposals and what happened to them (executed / dry_run / rejected + reason).",
@@ -592,8 +595,8 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		if err := ops.DecodeInto(raw, &fp); err != nil {
 			return fail("proposal has an unknown or mistyped field: %v", err)
 		}
-		if job == ops.JobDaily && fp.Type != ops.ActionExperimentStop {
-			return fail("free-form proposals are weekly-only (except experiment_stop); use {\"from_candidate\": ...}")
+		if job == ops.JobDaily && fp.Type != ops.ActionExperimentStop && fp.Type != ops.ActionFeePolicyUpdate {
+			return fail("free-form proposals are weekly-only (except experiment_stop and fee_policy_update); use {\"from_candidate\": ...}")
 		}
 		if err := ops.ValidateFree(fp, allowed); err != nil {
 			return fail("%v", err)
@@ -634,6 +637,43 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		warnings = append(warnings, "this endpoint queues every proposal for the owner's approval on Telegram; it is not applied until approved")
 	}
 	var risk *ops.Risk
+	var feeSim []ops.FeeSim
+	if p.Type == ops.ActionFeePolicyUpdate {
+		pol, err := ops.ParseFeePolicy(p.Action["policy"])
+		if err != nil {
+			return fail("%v", err)
+		}
+		chs, err := s.cfg.Store.FeeChannels()
+		if err != nil {
+			return fail("could not read channels: %v", err)
+		}
+		open := map[string]bool{}
+		for _, c := range chs {
+			open[c.ChanID] = true
+		}
+		if err := pol.Validate(s.cfg.Limits, open); err != nil {
+			return fail("fee policy: %v", err)
+		}
+		cur, ok, _ := ops.LoadFeePolicy(ops.FeePolicyStatePath(s.cfg.Queue.StateDir))
+		replaces := "none"
+		if ok {
+			replaces = cur.SHA
+			if cur.SHA == pol.SHA() {
+				return fail("this table is the same as the current one (%s); nothing to change", cur.SHA)
+			}
+		}
+		p.Current = map[string]any{"policy_sha": replaces}
+		feeSim = pol.Simulate(chs)
+		var last time.Time
+		if ts, ok := s.cfg.Store.LastFeePolicyChange(); ok {
+			last = time.Unix(ts, 0)
+		}
+		r := ops.FeePolicyRisk(feeSim, last, now, s.cfg.Limits)
+		risk = &r
+		if r.Exceeded() {
+			warnings = append(warnings, "beyond guide limits ("+r.Text()+"): the owner sees this as risk "+r.Level+"; make the change smaller if you can")
+		}
+	}
 	if p.Decision != ops.DecisionSkip && isPolicyType(p.Type) && p.Target.ChanID != "" {
 		if lp, ok := s.cfg.Store.LatestPolicy(p.Target.ChanID, "local"); ok {
 			var last time.Time
@@ -661,8 +701,42 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 	return okJSON(map[string]any{
 		"status": "accepted_for_review", "id": p.ID, "type": p.Type,
 		"decision": p.Decision, "action": p.Action, "proposals_left": left,
-		"warnings": warnings, "risk": risk,
+		"warnings": warnings, "risk": risk, "simulation": feeSim,
 	})
+}
+
+func (s *Service) handleFeePolicy(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	res := map[string]any{"active": false}
+	chs, err := s.cfg.Store.FeeChannels()
+	if err != nil {
+		return fail("could not read channels: %v", err)
+	}
+	rec, ok, err := ops.LoadFeePolicy(ops.FeePolicyStatePath(s.cfg.Queue.StateDir))
+	if err != nil {
+		return fail("could not read the fee policy: %v", err)
+	}
+	if ok {
+		res["active"] = true
+		res["policy"] = rec.Policy
+		res["sha"] = rec.SHA
+		res["approved_at"] = rec.ApprovedAt.Format(time.RFC3339)
+		res["proposal_id"] = rec.ProposalID
+		res["channels"] = rec.Policy.Simulate(chs)
+	} else {
+		res["channels"] = chs
+		res["note"] = "no fee policy yet: propose one with fee_policy_update (the owner approves it on Telegram)"
+	}
+	if ts, ok := s.cfg.Store.LastFeePolicyChange(); ok {
+		res["last_change"] = time.Unix(ts, 0).UTC().Format(time.RFC3339)
+	}
+	var last ops.FeePolicyRun
+	if ops.ReadJSON(ops.FeePolicyLastRunPath(s.cfg.Queue.StateDir), &last) == nil {
+		res["last_run"] = last
+	}
+	res["limits"] = map[string]any{"fee_min_ppm": s.cfg.Limits.FeeMinPPM, "fee_max_ppm": s.cfg.Limits.FeeMaxPPM,
+		"max_bands": ops.FeePolicyMaxBands, "min_fee_ppm_delta": []int64{ops.FeePolicyMinDeltaPPM, ops.FeePolicyMaxDeltaPPM},
+		"guide_fee_step_pct": s.cfg.Limits.FeeStepMaxPct, "guide_min_change_hours": s.cfg.Limits.MinChangeHours}
+	return okJSON(res)
 }
 
 func isPolicyType(t string) bool {
