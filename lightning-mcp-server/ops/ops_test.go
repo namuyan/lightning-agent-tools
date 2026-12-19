@@ -285,3 +285,27 @@ func formatUint(v uint64) string {
 	b[i] = byte('0' + v)
 	return string(b[i:])
 }
+
+func TestParsePlaybookRules(t *testing.T) {
+	template := "# Playbook\n\nFormat:\n\n    - [low|medium|high] <rule> (EXP-xxx)\n\n- [high] not a rule, above the Rules heading\n\n## Rules\n\n- [medium] keep fee above 2500 ppm on drained channels (EXP-001)\n  - [low] indented, ignored\n```\n- [low] in a fence, ignored\n```\n- [low] second rule (EXP-002)\n\n## Notes\n\n- [high] under Notes, ignored\n"
+	got := parsePlaybookRules(template, 10)
+	want := []string{"[medium] keep fee above 2500 ppm on drained channels (EXP-001)", "[low] second rule (EXP-002)"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := parsePlaybookRules("## Rules\n\n(none yet)\n", 10); len(got) != 0 {
+		t.Fatalf("empty rules: got %q", got)
+	}
+	// No Rules heading: whole file, still skipping indented examples.
+	if got := parsePlaybookRules("    - [low|medium|high] <rule>\n- [low] a\n- [high] b\n", 1); len(got) != 1 || got[0] != "[low] a" {
+		t.Fatalf("no heading: got %q", got)
+	}
+	// The shipped template yields no rules.
+	b, err := os.ReadFile("../deploy/kb/playbook.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parsePlaybookRules(string(b), 10); len(got) != 0 {
+		t.Fatalf("shipped template: got %q", got)
+	}
+}

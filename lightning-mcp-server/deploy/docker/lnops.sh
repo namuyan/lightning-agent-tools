@@ -24,6 +24,20 @@ case "$mode" in
     fi
     if [ -r "${LOOP_TLS_CERT:-/nonexistent}" ] && [ -r "${LOOP_MACAROON:-/nonexistent}" ]; then
       extra="$extra --loop-tlscert=$LOOP_TLS_CERT --loop-macaroon=$LOOP_MACAROON"
+    elif [ -n "${LOOP_TLS_CERT:-}${LOOP_MACAROON:-}" ]; then
+      # Loop is configured but its files cannot be read: say why instead of
+      # silently dropping the flags (the binary would only report that the
+      # flags are required).
+      for f in "${LOOP_TLS_CERT:-}" "${LOOP_MACAROON:-}"; do
+        if [ -z "$f" ]; then
+          echo "lnops: warning: LOOP_TLS_CERT and LOOP_MACAROON must both be set" >&2
+        elif [ ! -e "$f" ]; then
+          echo "lnops: warning: Loop file $f does not exist (is /loop mounted? run creds-sync or setup-host.sh)" >&2
+        elif [ ! -r "$f" ]; then
+          echo "lnops: warning: Loop file $f is not readable by uid $(id -u) ($(ls -ln "$f" 2>/dev/null | awk '{print "owner " $3 ":" $4 ", mode " $1}'))" >&2
+        fi
+      done
+      echo "lnops: warning: Loop flags not added; Loop commands (quotes, loop proposals) will fail" >&2
     fi
     if [ "${LNOPS_FORCE_DRY_RUN:-0}" = "1" ]; then
       extra="$extra --dry-run"

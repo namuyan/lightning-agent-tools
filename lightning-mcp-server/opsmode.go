@@ -324,7 +324,8 @@ func (f *execFlags) build(withNode bool) (*executor.Executor, func(), error) {
 
 func (f *execFlags) loopClient() (*loopclient.Client, error) {
 	if f.loopCert == "" || f.loopMac == "" {
-		return nil, fmt.Errorf("--loop-tlscert and --loop-macaroon are required")
+		return nil, fmt.Errorf("--loop-tlscert and --loop-macaroon are required " +
+			"(in Docker, the lnops wrapper adds them only when LOOP_TLS_CERT and LOOP_MACAROON are readable; see its warning above)")
 	}
 	return loopclient.New(f.loopURL, f.loopCert, f.loopMac)
 }
@@ -388,7 +389,24 @@ func runExecute(argv []string) error {
 		if err != nil {
 			return err
 		}
-		return executor.CollectLoopData(ctx, lc, e.Store, e.G.Limits, time.Now())
+		rep, err := executor.CollectLoopData(ctx, lc, e.Store, e.G.Limits, time.Now())
+		// Print what was stored even when a later step (list swaps) failed.
+		if rep.TS != 0 {
+			for _, q := range rep.Quotes {
+				if q.Error != "" {
+					fmt.Fprintf(os.Stderr, "quotes: %s %d sat: not stored: %s\n", q.Direction, q.AmountSat, q.Error)
+				}
+			}
+			fmt.Fprintf(os.Stderr, "quotes: stored %d, failed %d, skipped %d, swaps synced %d\n",
+				rep.Stored, rep.Failed, len(rep.Skipped), rep.SwapsSynced)
+			if encErr := out.Encode(rep); encErr != nil && err == nil {
+				err = encErr
+			}
+		}
+		if err == nil && rep.Stored == 0 && rep.Failed > 0 {
+			err = fmt.Errorf("no Loop quote could be stored (%d failed)", rep.Failed)
+		}
+		return err
 	case "ab-assign":
 		as, err := executor.AssignAB(e.Store, time.Now())
 		if err != nil {

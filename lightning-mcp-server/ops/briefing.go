@@ -277,6 +277,11 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 	return b, nil
 }
 
+// playbookTop returns up to n rules from playbook.md. Rules are the
+// "- [confidence] ..." list items under the "## Rules" heading (up to the
+// next "## " heading). If the file has no "## Rules" heading, the whole file
+// is scanned. Indented lines and fenced code blocks are never rules, so the
+// format example in the file's description is not picked up.
 func playbookTop(kb *KB, n int) []string {
 	out := []string{}
 	if kb == nil {
@@ -286,14 +291,50 @@ func playbookTop(kb *KB, n int) []string {
 	if err != nil {
 		return out
 	}
-	for _, line := range strings.Split(content, "\n") {
-		l := strings.TrimSpace(line)
-		if strings.HasPrefix(l, "- [") {
-			out = append(out, strings.TrimPrefix(l, "- "))
+	return parsePlaybookRules(content, n)
+}
+
+func parsePlaybookRules(content string, n int) []string {
+	out := []string{}
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	hasRules := false
+	for _, line := range lines {
+		if isRulesHeading(line) {
+			hasRules = true
+			break
+		}
+	}
+	inRules := !hasRules
+	inFence := false
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if strings.HasPrefix(line, "## ") || line == "##" {
+			if hasRules {
+				inRules = isRulesHeading(line)
+			}
+			continue
+		}
+		if !inRules || line != strings.TrimLeft(line, " \t") {
+			continue
+		}
+		if strings.HasPrefix(t, "- [") {
+			out = append(out, strings.TrimPrefix(t, "- "))
 			if len(out) >= n {
 				break
 			}
 		}
 	}
 	return out
+}
+
+func isRulesHeading(line string) bool {
+	t := strings.TrimSpace(line)
+	return strings.HasPrefix(t, "## ") && strings.EqualFold(strings.TrimSpace(t[3:]), "Rules")
 }

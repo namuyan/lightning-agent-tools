@@ -64,47 +64,102 @@ func (l *Loop) LoopIn(ctx context.Context, chanID, lastHop string, amt, maxCost 
 	return id, q.ExpectedCost(), err
 }
 
+// LoopQuoteResult is one attempted quote in a LoopDataReport.
+type LoopQuoteResult struct {
+	Direction string `json:"direction"`
+	AmountSat int64  `json:"amount_sat"`
+	Stored    bool   `json:"stored"`
+	CostSat   int64  `json:"worst_cost_sat,omitempty"`
+	CostPPM   int64  `json:"worst_cost_ppm,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// LoopDataReport summarizes one CollectLoopData run, so that `execute
+// quotes` says what it stored and which quotes it could not get, instead
+// of exiting silently.
+type LoopDataReport struct {
+	TS          int64             `json:"ts"`
+	Terms       ops.LoopTerms     `json:"terms"`
+	Quotes      []LoopQuoteResult `json:"quotes"`
+	Stored      int               `json:"stored"`
+	Failed      int               `json:"failed"`
+	Skipped     []string          `json:"skipped,omitempty"`
+	SwapsSynced int               `json:"swaps_synced"`
+}
+
 // CollectLoopData stores server terms and quotes for representative
-// amounts, and reconciles finished swaps into liquidity_costs. It runs as
-// the executor user because only it holds the loop macaroon.
-func CollectLoopData(ctx context.Context, c *loopclient.Client, s *ops.Store, l ops.Limits, now time.Time) error {
+// amounts, and records the cost of finished swaps. The report lists every
+// attempted quote with its result; amounts outside the server terms or
+// above loop_max_amount_sat are listed under Skipped.
+func CollectLoopData(ctx context.Context, c *loopclient.Client, s *ops.Store, l ops.Limits, now time.Time) (LoopDataReport, error) {
+	rep := LoopDataReport{TS: now.Unix()}
 	t, err := c.Terms(ctx)
 	if err != nil {
-		return fmt.Errorf("terms: %w", err)
+		return rep, fmt.Errorf("terms: %w", err)
 	}
-	if err := s.SetLoopTerms(ops.LoopTerms{OutMinSat: t.OutMin, OutMaxSat: t.OutMax,
-		InMinSat: t.InMin, InMaxSat: t.InMax, UpdatedAt: now.Unix()}); err != nil {
-		return err
+	rep.Terms = ops.LoopTerms{OutMinSat: t.OutMin, OutMaxSat: t.OutMax,
+		InMinSat: t.InMin, InMaxSat: t.InMax, UpdatedAt: now.Unix()}
+	if err := s.SetLoopTerms(rep.Terms); err != nil {
+		return rep, err
 	}
 	conf := l.LoopSweepConfTarget
 	if conf <= 0 {
 		conf = 100
 	}
+	record := func(dir string, amt, worst int64, detail []byte, qerr error) {
+		r := LoopQuoteResult{Direction: dir, AmountSat: amt}
+		if qerr == nil {
+			qerr = s.InsertLoopQuote(ops.LoopQuote{TS: now.Unix(), Direction: dir,
+				AmountSat: amt, CostSat: worst, Detail: string(detail)})
+		}
+		if qerr != nil {
+			r.Error = qerr.Error()
+			rep.Failed++
+		} else {
+			r.Stored, r.CostSat = true, worst
+			if amt > 0 {
+				r.CostPPM = worst * 1_000_000 / amt
+			}
+			rep.Stored++
+		}
+		rep.Quotes = append(rep.Quotes, r)
+	}
 	for _, amt := range []int64{250_000, 500_000, 1_000_000, 2_000_000, 5_000_000} {
 		if amt > l.LoopMaxAmountSat {
+			rep.Skipped = append(rep.Skipped, fmt.Sprintf("%d: above loop_max_amount_sat %d", amt, l.LoopMaxAmountSat))
 			continue
 		}
 		if amt >= t.OutMin && amt <= t.OutMax {
-			if q, err := c.QuoteOut(ctx, amt, conf); err == nil {
+			q, err := c.QuoteOut(ctx, amt, conf)
+			var worst int64
+			var d []byte
+			if err == nil {
 				// Store the worst case the executor will enforce, so that
 				// candidates and budgets are conservative.
-				worst := q.SwapFeeSat + 3*q.SweepFeeSat + routingCap(amt, l.LoopMaxRoutingFeePPM) +
+				worst = q.SwapFeeSat + 3*q.SweepFeeSat + routingCap(amt, l.LoopMaxRoutingFeePPM) +
 					routingCap(q.PrepayAmtSat, l.LoopMaxRoutingFeePPM)
-				d, _ := json.Marshal(map[string]any{"quote": q, "expected_cost_sat": q.ExpectedCost()})
-				_ = s.InsertLoopQuote(ops.LoopQuote{TS: now.Unix(), Direction: "out", AmountSat: amt, CostSat: worst, Detail: string(d)})
+				d, _ = json.Marshal(map[string]any{"quote": q, "expected_cost_sat": q.ExpectedCost()})
 			}
+			record("out", amt, worst, d, err)
+		} else {
+			rep.Skipped = append(rep.Skipped, fmt.Sprintf("out %d: outside server terms %d-%d", amt, t.OutMin, t.OutMax))
 		}
 		if amt >= t.InMin && amt <= t.InMax {
-			if q, err := c.QuoteIn(ctx, amt, ""); err == nil {
-				worst := q.SwapFeeSat + 3*q.PublishFeeSat
-				d, _ := json.Marshal(map[string]any{"quote": q, "expected_cost_sat": q.ExpectedCost()})
-				_ = s.InsertLoopQuote(ops.LoopQuote{TS: now.Unix(), Direction: "in", AmountSat: amt, CostSat: worst, Detail: string(d)})
+			q, err := c.QuoteIn(ctx, amt, "")
+			var worst int64
+			var d []byte
+			if err == nil {
+				worst = q.SwapFeeSat + 3*q.PublishFeeSat
+				d, _ = json.Marshal(map[string]any{"quote": q, "expected_cost_sat": q.ExpectedCost()})
 			}
+			record("in", amt, worst, d, err)
+		} else {
+			rep.Skipped = append(rep.Skipped, fmt.Sprintf("in %d: outside server terms %d-%d", amt, t.InMin, t.InMax))
 		}
 	}
 	swaps, err := c.ListSwaps(ctx)
 	if err != nil {
-		return fmt.Errorf("list swaps: %w", err)
+		return rep, fmt.Errorf("list swaps: %w", err)
 	}
 	for _, sw := range swaps {
 		if sw.State != "SUCCESS" && sw.State != "FAILED" {
@@ -124,8 +179,9 @@ func CollectLoopData(ctx context.Context, c *loopclient.Client, s *ops.Store, l 
 		if err := s.UpsertLiquidityCost(ops.LiquidityCost{Ref: "loop:" + sw.ID, TS: sw.LastUpdateNs / 1e9,
 			Kind: kind, ChanID: chanID, AmountSat: sw.AmountSat, CostSat: sw.CostSat,
 			Detail: "state=" + sw.State}); err != nil {
-			return err
+			return rep, err
 		}
+		rep.SwapsSynced++
 	}
-	return nil
+	return rep, nil
 }
