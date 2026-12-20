@@ -90,7 +90,7 @@ func (s *Store) Derive(now time.Time, date string, t HealthThresholds, l Limits,
 		return res, err
 	}
 	lin := LiquidityInput{Date: date, Metrics: metrics, Health: health, Budget: budget, Limits: l,
-		LoopTerms: s.GetLoopTerms(), FeeRateSatVB: s.LatestFeeEstimate(144)}
+		LoopTerms: s.GetLoopTerms(), FeeRateSatVB: s.LatestFeeEstimate(144), Onchain: s.GetOnchainBalance(now)}
 	lin.LoopOut, _ = s.LatestLoopQuotes("out")
 	lin.LoopIn, _ = s.LatestLoopQuotes("in")
 	lin.Graph, _ = s.LatestGraphNodes()

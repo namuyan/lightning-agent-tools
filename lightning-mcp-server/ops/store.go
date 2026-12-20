@@ -463,7 +463,9 @@ type NodeStatus struct {
 	// SyncedUptime7dPct also requires synced_to_chain: an unsynced node
 	// answers but is useless to peers. This is the KPI (IMPL_12 §12.1).
 	SyncedUptime7dPct float64 `json:"synced_uptime_7d_pct"`
-	DataStale         bool    `json:"data_stale"`
+	// OnchainSpendableSat funds opens and Loop In (-1 = unknown).
+	OnchainSpendableSat int64 `json:"onchain_spendable_sat"`
+	DataStale           bool  `json:"data_stale"`
 }
 
 // NodeStatus returns the latest node status.
@@ -491,6 +493,7 @@ func (s *Store) NodeStatus(now time.Time) (NodeStatus, error) {
 		now.Add(-7*24*time.Hour).Unix()).Scan(&avg, &synced)
 	ns.Uptime7dPct = round2(avg.Float64 * 100)
 	ns.SyncedUptime7dPct = round2(synced.Float64 * 100)
+	ns.OnchainSpendableSat = s.GetOnchainBalance(now).factValue()
 	return ns, nil
 }
 

@@ -213,6 +213,54 @@ func (s *Store) GetLoopTerms() LoopTerms {
 	return t
 }
 
+// OnchainBalance is the wallet balance recorded by collect.
+type OnchainBalance struct {
+	Known          bool  `json:"-"`
+	ConfirmedSat   int64 `json:"confirmed_sat"`
+	UnconfirmedSat int64 `json:"unconfirmed_sat"`
+	ReservedAnchor int64 `json:"reserved_anchor_sat"`
+	SpendableSat   int64 `json:"spendable_sat"` // confirmed minus the anchor reserve
+	UpdatedAt      int64 `json:"updated_at"`
+}
+
+// covers reports whether need sat can be paid on-chain (always true when
+// the balance is unknown, so an old collector filters nothing).
+func (b OnchainBalance) covers(need int64) bool {
+	return !b.Known || b.SpendableSat >= need
+}
+
+// factValue is the spendable balance for candidate facts (-1 = unknown).
+func (b OnchainBalance) factValue() int64 {
+	if !b.Known {
+		return -1
+	}
+	return b.SpendableSat
+}
+
+// SetOnchainBalance stores the latest wallet balance.
+func (s *Store) SetOnchainBalance(b OnchainBalance) error {
+	if b.SpendableSat = b.ConfirmedSat - b.ReservedAnchor; b.SpendableSat < 0 {
+		b.SpendableSat = 0
+	}
+	j, _ := json.Marshal(b)
+	return s.SetMeta("onchain_balance", string(j))
+}
+
+// GetOnchainBalance returns the stored balance; Known is false if none was
+// recorded in the last 2 days.
+func (s *Store) GetOnchainBalance(now time.Time) OnchainBalance {
+	return parseOnchainBalance(s.GetMeta("onchain_balance"), now)
+}
+
+func parseOnchainBalance(raw string, now time.Time) OnchainBalance {
+	var b OnchainBalance
+	if err := json.Unmarshal([]byte(raw), &b); err != nil || b.UpdatedAt == 0 {
+		return OnchainBalance{}
+	}
+	b.Known = now.Unix()-b.UpdatedAt <= 2*24*3600
+	return b
+}
+
 // LatestFeeEstimate returns the newest sat/vB estimate for a conf target
 // (0 if none).
 func (s *Store) LatestFeeEstimate(conf int) float64 {

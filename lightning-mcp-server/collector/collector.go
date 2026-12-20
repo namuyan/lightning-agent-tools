@@ -435,12 +435,21 @@ func (c *Collector) Forwards(ctx context.Context) error {
 	return nil
 }
 
-// Fees records on-chain fee estimates (needs the WalletKit client).
+// Fees records the wallet balance and on-chain fee estimates (the
+// estimates need the WalletKit client).
 func (c *Collector) Fees(ctx context.Context) error {
+	ts := c.now().Unix()
+	// A failed balance read must not stop the fee estimates; after 2 days
+	// without a balance the candidates stop filtering on it.
+	if wb, err := c.LN.WalletBalance(ctx, &lnrpc.WalletBalanceRequest{}); err != nil {
+		c.logf("fees: wallet balance: %v", err)
+	} else if err := c.Store.SetOnchainBalance(ops.OnchainBalance{ConfirmedSat: wb.ConfirmedBalance,
+		UnconfirmedSat: wb.UnconfirmedBalance, ReservedAnchor: wb.ReservedBalanceAnchorChan, UpdatedAt: ts}); err != nil {
+		return err
+	}
 	if c.Wallet == nil {
 		return nil
 	}
-	ts := c.now().Unix()
 	for _, conf := range []int32{2, 6, 144} {
 		r, err := c.Wallet.EstimateFee(ctx, &walletrpc.EstimateFeeRequest{ConfTarget: conf})
 		if err != nil {

@@ -20,7 +20,13 @@ type LiquidityInput struct {
 	// (0 = unknown: no open/close candidates).
 	FeeRateSatVB float64
 	Graph        []GraphNode
+	// Onchain is the wallet's spendable on-chain balance. Opens and Loop In
+	// are paid from it; with Known false nothing is filtered.
+	Onchain OnchainBalance
 }
+
+// loopInOnchainMarginSat is kept free for the Loop In HTLC's miner fee.
+const loopInOnchainMarginSat = 50_000
 
 // Approximate vbytes of a funding and a cooperative closing transaction.
 const (
@@ -186,6 +192,9 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 		case ratio <= 0.2 && t.InMinSat > 0 && !rebalanced[m.ChanID] &&
 			(m.Flow30dOutSat > 0 || m.FailedInsufficient30d > 0):
 			amt := floorTo(min64(m.CapacitySat/2-m.LocalSat, t.InMaxSat, l.LoopMaxAmountSat), 10_000)
+			if in.Onchain.Known {
+				amt = min64(amt, floorTo(in.Onchain.SpendableSat-loopInOnchainMarginSat, 10_000))
+			}
 			if amt < t.InMinSat {
 				continue
 			}
@@ -207,7 +216,8 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 				Reason:  "local_light_loop_in",
 				Facts: map[string]any{"quote_cost_ppm": ppm, "quote_amount_sat": q.AmountSat, "worst_case_cost_sat": est,
 					"flow_30d_out_sat": m.Flow30dOutSat, "failed_insufficient_30d": m.FailedInsufficient30d,
-					"budget_remaining_sat": in.Budget.RemainingSat, "note": "no rebalance source was available"},
+					"budget_remaining_sat": in.Budget.RemainingSat, "onchain_spendable_sat": in.Onchain.factValue(),
+					"note": "no rebalance source was available"},
 				ExpectedEffect: fmt.Sprintf("Loop In %d sat via this peer (worst case ~%d sat, %d ppm) raises local ratio %.2f→~%.2f. Needs on-chain funds.",
 					amt, est, ppm, ratio, float64(m.LocalSat+amt)/float64(m.CapacitySat)),
 				Health: h.Label,
@@ -268,6 +278,9 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 			continue
 		}
 		amt := min64(max64(m.CapacitySat, l.OpenMinAmountSat), l.OpenMaxAmountSat)
+		if !in.Onchain.covers(amt + openCost) {
+			continue
+		}
 		income30 := m.FailedInsufficientSat30d * m.FeePPM / 1_000_000
 		if income30 <= 0 {
 			continue
@@ -285,7 +298,8 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 			Reason:  "failed_htlc_demand",
 			Facts: map[string]any{"existing_chan_id": m.ChanID, "failed_insufficient_30d": m.FailedInsufficient30d,
 				"failed_insufficient_sat_30d": m.FailedInsufficientSat30d, "fee_ppm": m.FeePPM,
-				"estimated_open_fee_sat": openCost, "estimated_income_30d_sat": income30, "payback_days": payback},
+				"estimated_open_fee_sat": openCost, "estimated_income_30d_sat": income30, "payback_days": payback,
+				"onchain_spendable_sat": in.Onchain.factValue()},
 			ExpectedEffect: fmt.Sprintf("A second %d sat channel to this peer could capture ~%d sat/30d of failed demand; payback ~%d days.",
 				amt, income30, payback),
 			Health: in.Health[m.ChanID].Label,
@@ -294,7 +308,8 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 	// Exploratory candidates from the graph (low confidence, max 2).
 	explore := 0
 	for _, n := range in.Graph {
-		if explore >= 2 || peers[n.Pubkey] || !n.HasAddress || n.NumChannels < 50 || openCost > remaining {
+		if explore >= 2 || peers[n.Pubkey] || !n.HasAddress || n.NumChannels < 50 || openCost > remaining ||
+			!in.Onchain.covers(l.OpenMinAmountSat+openCost) {
 			continue
 		}
 		explore++
@@ -306,7 +321,8 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 			Reason:  "graph_exploratory",
 			Facts: map[string]any{"num_channels": n.NumChannels, "capacity_sat": n.CapacitySat,
 				"median_fee_ppm": n.MedianFeePPM, "estimated_open_fee_sat": openCost,
-				"confidence": "low", "note": "no routing-demand evidence; treat as an experiment"},
+				"onchain_spendable_sat": in.Onchain.factValue(),
+				"confidence":            "low", "note": "no routing-demand evidence; treat as an experiment"},
 			ExpectedEffect: fmt.Sprintf("Exploratory %d sat channel to a well-connected node (%d channels); track for 30 days.",
 				l.OpenMinAmountSat, n.NumChannels),
 		})
