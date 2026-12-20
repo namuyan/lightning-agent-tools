@@ -186,6 +186,9 @@ func (e *Executor) context(ctx context.Context, p ops.Proposal) (EvalContext, er
 	}
 	chanID := ChanOf(p)
 	var err error
+	if p.Type == ops.ActionFeeUpdate || p.Type == ops.ActionExperimentStart {
+		_, ec.FeePolicyActive = e.currentFeePolicy()
+	}
 	if ec.Budget, err = e.Store.Budget(e.G.Limits.FixedMarginSat); err != nil {
 		return ec, err
 	}

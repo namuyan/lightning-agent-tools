@@ -691,6 +691,12 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		return fail("summary_ja is required: 1-3 sentences in Japanese for the owner, with the key numbers (shown on Telegram with the approve/reject buttons)")
 	}
 
+	if why := ops.FeePolicyConflict(p); why != "" {
+		if _, active, _ := ops.LoadFeePolicy(ops.FeePolicyStatePath(s.cfg.Queue.StateDir)); active {
+			return fail("%s", why)
+		}
+	}
+
 	warnings := []string{}
 	if p.Decision != ops.DecisionSkip && p.Target.ChanID != "" {
 		_, health, _ := s.cfg.Store.LatestHealth()

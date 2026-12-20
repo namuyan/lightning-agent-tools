@@ -42,6 +42,11 @@ type EvalContext struct {
 	FeeChannels        []ops.FeeChannel
 	FeePolicySHA       string
 	FeePolicyChangedAt time.Time
+
+	// FeePolicyActive: an approved fee policy exists, so charge-lnd owns
+	// the outbound fees (single fee_update and fee_ppm experiments are
+	// refused, see ops.FeePolicyConflict).
+	FeePolicyActive bool
 }
 
 // Evaluate is the policy-only shorthand used by older callers and tests.
@@ -123,6 +128,11 @@ func (g Guardrails) EvaluateRisk(p ops.Proposal, ec EvalContext) (Decision, ops.
 	}
 	if ec.ABGroup == "A" && p.Type != ops.ActionExperimentStop && p.Type != ops.ActionCloseChannel {
 		return reject("channel %s is in control group A (LNDg Auto-Fees); leave it alone", ChanOf(p)), risk
+	}
+	if ec.FeePolicyActive {
+		if why := ops.FeePolicyConflict(p); why != "" {
+			return reject("%s", why), risk
+		}
 	}
 
 	var d Decision

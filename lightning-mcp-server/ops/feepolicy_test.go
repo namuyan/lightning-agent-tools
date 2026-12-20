@@ -134,3 +134,40 @@ func TestFeePolicySimulateAndRender(t *testing.T) {
 }
 
 func jsonUnmarshal(s string, v any) error { return json.Unmarshal([]byte(s), v) }
+
+func TestFeePolicyConflictAndIgnores(t *testing.T) {
+	fee := Proposal{Type: ActionFeeUpdate, Decision: DecisionAccept, Action: map[string]any{"fee_ppm": 300.0}}
+	if FeePolicyConflict(fee) == "" {
+		t.Error("fee_update must conflict with an active fee policy")
+	}
+	fee.Decision = DecisionSkip
+	if FeePolicyConflict(fee) != "" {
+		t.Error("a skip never conflicts")
+	}
+	exp := Proposal{Type: ActionExperimentStart, Decision: DecisionAccept, Action: map[string]any{"variable": "fee_ppm"}}
+	if FeePolicyConflict(exp) == "" {
+		t.Error("a fee_ppm experiment must conflict")
+	}
+	exp.Action["variable"] = "inbound_fee_ppm"
+	if FeePolicyConflict(exp) != "" {
+		t.Error("an inbound experiment does not conflict")
+	}
+	if FeePolicyConflict(Proposal{Type: ActionInboundFeeUpdate, Decision: DecisionAccept}) != "" {
+		t.Error("inbound updates do not conflict")
+	}
+
+	chs := []FeeChannel{{ChanID: "1", LocalSat: 50, RemoteSat: 50, FeePPM: 100}, {ChanID: "2", LocalSat: 50, RemoteSat: 50, FeePPM: 100}}
+	ids := MarkFeeIgnores(chs, map[string]string{"2": "fee_ppm experiment EXP-006"})
+	if len(ids) != 1 || ids[0] != "2" || !chs[1].Ignore || chs[0].Ignore {
+		t.Fatalf("ignores: %v %+v", ids, chs)
+	}
+	min, max := int64(500), int64(900)
+	pol := FeePolicy{Default: FeeRule{Strategy: "proportional", MinFeePPM: &min, MaxFeePPM: &max}, MinFeePPMDelta: 100}
+	sims := pol.Simulate(chs)
+	if sims[1].Band != "ignore" || sims[1].Note != "fee_ppm experiment EXP-006" || sims[1].Change {
+		t.Errorf("ignored channel simulated as %+v", sims[1])
+	}
+	if !strings.Contains(pol.RenderChargeConfig(ids), "chan.id = 2\nstrategy = ignore") {
+		t.Error("config must tell charge-lnd to ignore channel 2")
+	}
+}

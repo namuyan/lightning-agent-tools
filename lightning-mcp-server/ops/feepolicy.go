@@ -191,7 +191,8 @@ type FeeChannel struct {
 	LocalSat    int64  `json:"local_sat"`
 	RemoteSat   int64  `json:"remote_sat"`
 	FeePPM      int64  `json:"fee_ppm"`
-	Ignore      bool   `json:"ignore,omitempty"` // A/B group A
+	Ignore      bool   `json:"ignore,omitempty"`      // charge-lnd must not touch it
+	IgnoreNote  string `json:"ignore_note,omitempty"` // why (A/B group A, fee_ppm experiment)
 }
 
 // FeeSim is the simulated result for one channel.
@@ -250,7 +251,10 @@ func (p FeePolicy) Simulate(chs []FeeChannel) []FeeSim {
 			s.LocalRatio = math.Round(float64(c.LocalSat)/float64(tot)*1000) / 1000
 		}
 		if c.Ignore {
-			s.Band, s.Note = "ignore", "A/B control group"
+			s.Band, s.Note = "ignore", c.IgnoreNote
+			if s.Note == "" {
+				s.Note = "A/B control group"
+			}
 			out = append(out, s)
 			continue
 		}
@@ -480,4 +484,25 @@ type FeePolicyRun struct {
 	SHA     string    `json:"sha,omitempty"`
 	Changes []FeeSim  `json:"changes"`
 	Error   string    `json:"error,omitempty"`
+}
+
+// FeePolicyConflict explains why a proposal cannot work while a fee policy
+// is active, or returns "". charge-lnd rewrites the outbound fee of every
+// channel it is not told to ignore three times a day, so a single fee_update
+// would be undone within hours (and its prediction graded on the undone
+// state). Outbound fees go through the table instead: an override for the
+// channel. fee_ppm experiments are refused for the same reason.
+func FeePolicyConflict(p Proposal) string {
+	if p.Decision == DecisionSkip {
+		return ""
+	}
+	switch {
+	case p.Type == ActionFeeUpdate:
+		return "a fee policy is active: charge-lnd sets outbound fees and would undo a single fee_update within hours; propose a fee_policy_update with an override for this channel instead"
+	case p.Type == ActionExperimentStart:
+		if v, _ := p.Action["variable"].(string); v == "fee_ppm" {
+			return "a fee policy is active: charge-lnd sets outbound fees, so a fee_ppm experiment would be undone within hours; use inbound_fee_ppm or max_htlc_msat, or test fees with a fee_policy_update override"
+		}
+	}
+	return ""
 }

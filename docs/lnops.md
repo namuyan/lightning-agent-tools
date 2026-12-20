@@ -98,14 +98,23 @@ in the last 24 h:
 ## Docker (recommended)
 
 `lightning-mcp-server/deploy/docker/` runs `collect`, `execute` (every 15 min),
-`quotes` (every 6 h) and `notify` as one compose stack, with `serve` available
-as the `mcp` service (profile `agent`). One host user owns `/opt/lnops`;
-privilege separation is done by mounts (the `mcp` container never sees the
+`quotes` (every 6 h), `feepolicy` (charge-lnd from the approved fee table,
+three times a day) and `notify` as one compose stack. `serve` is available as
+`mcp-remote` (profile `remote`: HTTP with bearer tokens for a cloud agent, all
+proposals need approval, no lnd credentials) and as the stdio `mcp` service
+(profile `agent`, for manual tests). One host user owns `/opt/lnops`;
+privilege separation is done by mounts (the MCP containers never see the
 executor or Loop credentials, `approvals/`, or a writable `ops.db`). lnd,
 loopd and LNDg stay outside the stack (`network_mode: host`). See
-`deploy/docker/README.md` (Japanese) for setup and daily operation.
+`deploy/docker/README.md` (Japanese) for setup and daily operation, and
+`deploy/node/README.md` for the host-side watchdog and credential sync.
 
-The systemd setup below is kept as an alternative.
+The systemd setup below is kept only as a sketch and is **not maintained**.
+Known gaps: the units use `Group=lnops`, which the steps never create; the
+policy macaroon below lacks the permissions the executor now needs (use the
+list in `deploy/docker/executor.perms`); the `execute` commands need the same
+`--lnd-*` and Loop flags as `lnops-execute.service`; there is no unit for the
+fee policy runner or the remote MCP server. Use Docker.
 
 ## Setup (Phase 0, systemd)
 

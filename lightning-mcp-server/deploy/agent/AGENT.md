@@ -1,6 +1,6 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.9 (2026-12-20: run_id across MCP sessions, sha256 rule, owner fee changes void predictions)
+Version: 1.10 (2026-12-21: while a fee policy is active, single fee_update and fee_ppm experiments are refused)
 Read all of it at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
 **Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again **once**; if it still differs, continue with that copy and mention it in `open_items`. The `sha256` is always that of the whole file, also when you ask for one job's sections, so the two values are comparable.
@@ -222,7 +222,7 @@ Only when no candidate fits and the todo asks for it. All fields are required:
 <!-- jobs: daily,weekly -->
 ### 5.8 Fee policy (charge-lnd)
 
-Outbound fees are set by **charge-lnd** three times a day (01:00, 09:00, 17:00 local time) from a **band table** that the owner approved. You do not change single fees; you review the table and, when the data supports it, propose a new one. When a table is active there are no `fee_update` candidates.
+Outbound fees are set by **charge-lnd** three times a day (01:00, 09:00, 17:00 local time) from a **band table** that the owner approved. You do not change single fees; you review the table and, when the data supports it, propose a new one. When a table is active there are no `fee_update` candidates, and a free-form `fee_update` or an `experiment_start` with `variable: "fee_ppm"` is **refused** (charge-lnd would undo it within hours). To change one channel's fee, add or change an `overrides` entry for it in the table.
 
 Why bands: a channel can be drained in about 20 minutes, much faster than any proposal can be approved. What protects it is a fee that is already high enough while our side still has liquidity. Once a channel is empty, a low fee no longer matters much.
 
@@ -291,7 +291,7 @@ Start an experiment only in the weekly job, with a free-form proposal:
 }
 ```
 
-- `variable` is exactly one of `fee_ppm`, `inbound_fee_ppm`, `max_htlc_msat`. The change must also respect the normal fee limits.
+- `variable` is exactly one of `fee_ppm`, `inbound_fee_ppm`, `max_htlc_msat`. The change must also respect the normal fee limits. While a fee policy is active (5.8), `fee_ppm` is refused: use `inbound_fee_ppm` or `max_htlc_msat`, or test a fee with a table override.
 - Only `healthy` channels (or `watch` with `"purpose": "recovery"`), never top-20% channels, never a channel that already has an experiment.
 - Write the plan in `kb/experiments/<exp_id>.md` (template `experiments/TEMPLATE.md`) in the same run.
 - To stop or conclude, submit `experiment_stop` with `{"exp_id", "reason", "revert": true|false, "conclusion"?}`. The todo tells you when.

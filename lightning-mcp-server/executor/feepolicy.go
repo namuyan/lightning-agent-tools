@@ -243,14 +243,7 @@ func (r *FeePolicyRunner) Run(ctx context.Context) (ops.FeePolicyRun, error) {
 		run.Error = "list channels: " + err.Error()
 		return finish()
 	}
-	ab, _ := e.Store.ABGroups()
-	var ignore []string
-	for i := range before {
-		if ab[before[i].ChanID].Group == "A" {
-			before[i].Ignore = true
-			ignore = append(ignore, before[i].ChanID)
-		}
-	}
+	ignore := ops.MarkFeeIgnores(before, e.Store.FeeIgnores())
 	sims := rec.Policy.Simulate(before)
 
 	f, err := os.CreateTemp("", "charge-*.config")

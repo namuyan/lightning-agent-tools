@@ -11,11 +11,12 @@ systemd ユニット（`deploy/systemd/`）の代わりに、docker compose で 
 | `quotes` | ○（6時間ごとに `execute quotes`） | Loop の見積もりと実費の照合 | Loop のみ |
 | `notify` | ○ | Telegram 通知と承認コマンド | 限定マカロン、Loop、notify.yaml |
 | `feepolicy` | ○（01:00 / 09:00 / 17:00） | 承認された手数料の表から charge-lnd を実行（別イメージ `lnops-feepolicy:local`） | 限定マカロン |
-| `mcp` | ×（`agent` プロファイル） | エージェント用 MCP サーバー（stdio） | readonly.macaroon、ops.db は読み取りのみ |
+| `mcp-remote` | ○（`remote` プロファイル） | Muse などクラウドのエージェント用のリモート MCP（HTTP、トークン認証、提案は全件承認制。手順は `../remote/README.md`） | なし（LND につながない）、トークン、ops.db は読み取りのみ |
+| `mcp` | ×（`agent` プロファイル） | 手動の試験用の MCP サーバー（stdio） | readonly.macaroon、ops.db は読み取りのみ |
 
 - ホスト側のユーザーは1つ（`/opt/lnops` の所有者）。全コンテナがこの UID で動く
-- 権限の分離はマウントで行う。`mcp` には実行用の鍵・`approvals/`・`guardrails.yaml` の書き込みを一切渡さない
-- `network_mode: host` なので、LND は `localhost:10009`、loopd は `localhost:8081` のまま接続できる
+- 権限の分離はマウントで行う。`mcp-remote`・`mcp` には実行用の鍵・`approvals/`・`guardrails.yaml` の書き込みを一切渡さない
+- `network_mode: host` なので、LND は `localhost:10009`、loopd は `localhost:8081`（`.env` の `LOOP_REST_URL` で変更）のまま接続できる
 
 ## 初回セットアップ
 
@@ -40,7 +41,24 @@ docker compose restart notify   # 1つだけ再起動
 docker compose down             # 全部停止
 ```
 
+`mcp-remote` は `remote` プロファイルなので、`docker compose up -d` では起動も更新もされない。`docker compose --profile remote up -d mcp-remote` を別に実行する。
+
 LND を止める保守のときは、先に `touch /opt/lnops/control/MAINTENANCE` を置く（終わったら消す）。
+
+## 更新（git pull のあと）
+
+```bash
+git pull
+cd lightning-mcp-server/deploy/docker
+docker compose build
+docker compose up -d
+docker compose --profile remote up -d mcp-remote     # 使っている場合。これがないと古いイメージのまま
+cp ../agent/AGENT.md /opt/lnops/agent/AGENT.md       # setup-host.sh は既存の AGENT.md を上書きしない
+```
+
+- `executor.perms` が変わったとき：`/opt/lnops/secrets/executor/executor.macaroon` を消して `./setup-host.sh`。`deploy/node/` を入れているなら `../node/install.sh` も（自動の作り直しに使う写しを更新する）
+- スキーマの変更は起動時に自動で入る
+- `git pull` が以前の未追跡ファイルで止まったら、`deploy/docker/` の中の `.env` 以外の該当ファイルを消してから
 
 ## 人間の操作
 
@@ -57,6 +75,8 @@ docker compose exec collect sqlite3 -readonly /opt/lnops/data/ops.db \
 ## 手数料の表（charge-lnd）
 
 仕様は Project の `impl/IMPL_17_FEE_POLICY.md`。表が承認されるまで `feepolicy` は何もしない。
+
+表がある間、charge-lnd は全チャネル（A/B の A群と、`fee_ppm` の実験中のチャネルを除く）の outbound 手数料を書き換える。そのため個別の `fee_update` と `fee_ppm` の実験は却下される（1日のうちに表の値へ戻されるため）。特定のチャネルの手数料は表の `overrides` で変える。
 
 初回の準備（限定マカロンに charge-lnd が使う読み取りの権限を足すため、作り直す）：
 
@@ -118,15 +138,18 @@ docker compose run --rm -T mcp <<'EOF'
 EOF
 ```
 
+ヒアドキュメントだと入力がすぐ閉じて応答の前に終わることがある。そのときは `{ cat requests.jsonl; sleep 5; } | docker compose run --rm -T mcp` のように最後に待ちを入れる。
+
 ジョブを変えるときは `docker compose run --rm -T mcp lnops serve --live=grpc --ops --profile=weekly`。
 
-## 未対応（エージェントの実行環境が決まってから）
+## 未対応
 
-- エージェント本体（Muse の実行環境）のコンテナと、daily / weekly の定期起動
-- `lnops-alert.path` の代わり（アラートが出たら alert ジョブを起動する仕組み）
+- アラートが出たら alert ジョブを起動する仕組み（クラウドのエージェントはこちらから起動できないので、アラートは Telegram で人が受ける）
 - `rebalance_cmd` で使う外部リバランサー（rebalance-lnd など）はイメージに入っていない。Phase 2 でイメージに追加する
 
 ## 注意
 
-- LND の tls.cert を作り直したら `/opt/lnops/secrets/*/tls.cert` を消して `./setup-host.sh` を再実行する
+- `/opt/lnops/config/guardrails.yaml` を変えたら `docker compose restart collect mcp-remote`（この2つは起動時にしか読まない。execute・feepolicy は実行ごとに読む）
+- `.env` を変えたら `docker compose up -d`（`restart` では環境変数とマウントが変わらない）
+- LND・loopd の tls.cert やマカロンが変わったときは、`deploy/node/` の `creds-sync.sh` を入れていれば自動で `/opt/lnops/secrets/` に反映される。入れていなければ `/opt/lnops/secrets/*/tls.cert` を消して `./setup-host.sh` を再実行する
 - `docker` グループに入っているユーザーは実質 root 権限を持つ。エージェントの実行環境をホストで動かす場合、そのユーザーを `docker` グループに入れないこと

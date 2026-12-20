@@ -236,23 +236,58 @@ func samePolicy(a, b Policy) bool {
 		a.TimeLockDelta == b.TimeLockDelta
 }
 
+// FeeIgnores returns the channels charge-lnd must not touch, with the
+// reason: A/B group A (LNDg Auto-Fees) and channels with a running fee_ppm
+// experiment (the experiment owns that fee until it stops).
+func (s *Store) FeeIgnores() map[string]string {
+	out := map[string]string{}
+	if ab, err := s.ABGroups(); err == nil {
+		for id, a := range ab {
+			if a.Group == "A" {
+				out[id] = "A/B control group"
+			}
+		}
+	}
+	if running, err := s.Experiments("running"); err == nil {
+		for _, x := range running {
+			if x.Variable == "fee_ppm" && x.ChanID != "" {
+				out[x.ChanID] = "fee_ppm experiment " + x.ID
+			}
+		}
+	}
+	return out
+}
+
+// MarkFeeIgnores sets Ignore on the channels charge-lnd must not touch and
+// returns their ids.
+func MarkFeeIgnores(chs []FeeChannel, ignores map[string]string) []string {
+	var ids []string
+	for i := range chs {
+		if note, ok := ignores[chs[i].ChanID]; ok {
+			chs[i].Ignore, chs[i].IgnoreNote = true, note
+			ids = append(ids, chs[i].ChanID)
+		}
+	}
+	return ids
+}
+
 // FeeChannels returns our open channels (latest snapshot) with our current
-// fee; A/B group A channels are marked as ignored.
+// fee; channels charge-lnd must not touch (FeeIgnores) are marked.
 func (s *Store) FeeChannels() ([]FeeChannel, error) {
 	chans, err := s.LatestChannels()
 	if err != nil {
 		return nil, err
 	}
-	ab, _ := s.ABGroups()
 	out := make([]FeeChannel, 0, len(chans))
 	for _, c := range chans {
 		f := FeeChannel{ChanID: c.ChanID, CapacitySat: c.CapacitySat, LocalSat: c.LocalSat,
-			RemoteSat: c.RemoteSat, Ignore: ab[c.ChanID].Group == "A"}
+			RemoteSat: c.RemoteSat}
 		if lp, ok := s.LatestPolicy(c.ChanID, "local"); ok {
 			f.FeePPM = lp.FeePPM
 		}
 		out = append(out, f)
 	}
+	MarkFeeIgnores(out, s.FeeIgnores())
 	return out, nil
 }
 

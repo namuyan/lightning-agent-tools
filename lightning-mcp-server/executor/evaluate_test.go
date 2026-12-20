@@ -50,6 +50,12 @@ func TestEvaluatePaidAndExperiments(t *testing.T) {
 		{"exp-stop-ok", prop(ops.ActionExperimentStop, map[string]any{"exp_id": "EXP-001", "revert": true, "reason": "danger"}),
 			func(e *EvalContext) { e.Experiment = &ops.Experiment{ID: "EXP-001", Status: "running"} }, VerdictAuto, ""},
 		{"exp-stop-missing", prop(ops.ActionExperimentStop, map[string]any{"exp_id": "EXP-009"}), nil, VerdictReject, "not found"},
+		{"fee-update-under-policy", prop(ops.ActionFeeUpdate, map[string]any{"fee_ppm": 350.0}),
+			func(e *EvalContext) { e.FeePolicyActive = true }, VerdictReject, "fee policy is active"},
+		{"exp-fee-under-policy", prop(ops.ActionExperimentStart, map[string]any{"exp_id": "EXP-006", "chan_id": "111111", "variable": "fee_ppm", "value": 350.0, "days": 14.0}),
+			func(e *EvalContext) { e.FeePolicyActive = true }, VerdictReject, "fee policy is active"},
+		{"exp-inbound-under-policy", prop(ops.ActionExperimentStart, map[string]any{"exp_id": "EXP-006", "chan_id": "111111", "variable": "inbound_fee_ppm", "value": -50.0, "days": 14.0}),
+			func(e *EvalContext) { e.FeePolicyActive = true }, VerdictAuto, ""},
 	}
 	for _, c := range cases {
 		ec := base
