@@ -451,6 +451,10 @@ type FeePolicyRecord struct {
 	SHA        string    `json:"sha"`
 	ProposalID string    `json:"proposal_id"`
 	ApprovedAt time.Time `json:"approved_at"`
+	// Source is "human" when the owner wrote the table (execute fee-policy
+	// propose); empty for a table the agent proposed. The fee changes of
+	// an owner's table void the agent's predictions on those channels.
+	Source string `json:"source,omitempty"`
 }
 
 // LoadFeePolicy reads a stored policy; ok is false when there is none.

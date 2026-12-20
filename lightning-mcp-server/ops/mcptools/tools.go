@@ -92,11 +92,11 @@ func str(desc string) map[string]any { return map[string]any{"type": "string", "
 func (s *Service) Register(r Registrar) []string {
 	defs := []toolDef{
 		{&mcp.Tool{Name: "ops_get_instructions",
-			Description: "CALL THIS FIRST in every run and chat session. Returns AGENT.md, your operating instructions, exactly as installed on the owner's server (version, sha256, content). In a scheduled run pass job (daily, weekly or alert) to get only what that job needs; in a chat with the owner omit job to get the whole file. Follow this copy; do not use copies from other places (e.g. GitHub).",
+			Description: "CALL THIS FIRST in every run and chat session. Returns AGENT.md, your operating instructions, exactly as installed on the owner's server (version, sha256, content). In a scheduled run pass job (daily, weekly or alert) to get only what that job needs; in a chat with the owner omit job to get the whole file. Follow this copy; do not use copies from other places (e.g. GitHub). sha256 is always that of the whole file, also when job is given, so it can be compared with briefing.instructions.sha256.",
 			InputSchema: schema(map[string]any{"job": map[string]any{"type": "string", "enum": []string{"daily", "weekly", "alert"}}})},
 			s.handleInstructions, all},
 		{&mcp.Tool{Name: "ops_get_briefing",
-			Description: "CALL RIGHT AFTER ops_get_instructions. Returns everything for this run: node status, health summary, budget, limits, allowed_actions, an ordered todo list, experiments, pending proposals, recent results, last run summary, playbook rules.",
+			Description: "CALL RIGHT AFTER ops_get_instructions. Returns everything for this run: node status, health summary, budget, limits, allowed_actions, an ordered todo list, experiments, pending proposals, recent results, last run summary, playbook rules. Starts a run: pass its run_id to ops_submit_proposal, ops_flag_for_human and ops_end_run (needed when they are called on another MCP session, e.g. after a reconnect). If briefing.instructions.sha256 differs from the sha256 you read, call ops_get_instructions again once; if it still differs, continue and mention it in open_items.",
 			InputSchema: schema(map[string]any{"job": map[string]any{"type": "string", "enum": []string{"daily", "weekly", "alert"}}}, "job")},
 			s.handleBriefing, all},
 		{&mcp.Tool{Name: "ops_end_run",
@@ -123,7 +123,7 @@ func (s *Service) Register(r Registrar) []string {
 			Description: "Check a fee policy table WITHOUT submitting it: validation errors, the simulation on today's balances (band and fee per channel) and the risk level the owner would see. Use it to make a table smaller before ops_submit_proposal.",
 			InputSchema: schema(map[string]any{"policy": map[string]any{"type": "object"}}, "policy")},
 			s.handleCheckFeePolicy, dw},
-		{&mcp.Tool{Name: "ops_get_budget", Description: "Liquidity budget: monthly budget, spent, remaining, 90-day net.",
+		{&mcp.Tool{Name: "ops_get_budget", Description: "Liquidity budget: monthly budget, spent, remaining, 90-day net. spent_sat and remaining_sat count only actions lnops started; owner_spent_30d_sat and owner_cost_90d_sat are the owner's own Loop / rebalance costs (not your budget, but included in cost_90d_sat and net_90d_sat).",
 			InputSchema: schema(map[string]any{})}, s.handleBudget, all},
 		{&mcp.Tool{Name: "ops_get_ledger", Description: "Recent proposals and what happened to them (executed / dry_run / rejected + reason).",
 			InputSchema: schema(map[string]any{"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50}})},
@@ -140,7 +140,8 @@ func (s *Service) Register(r Registrar) []string {
 			s.handleReadKB, all},
 		{&mcp.Tool{Name: "ops_submit_proposal",
 			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (English, >=2 numbers),\"summary_ja\" (Japanese, 1-3 sentences for the owner; required for accept/modify on the remote server),\"review_after_days\",\"modifications\"?,\"prediction\"}. Free form (weekly; in daily only experiment_stop and fee_policy_update): {type,target,action,rationale,summary_ja,evidence,expected_effect,review_after_days,prediction}. fee_policy_update: action {\"policy\": {...}} (AGENT.md 5.8; check it first with ops_check_fee_policy), target {}, and prediction.chan_id is required because there is no target channel. prediction is required for accept/modify (except experiments, open, close) and optional for skip: {\"metric\": one of briefing.predictions.metrics, \"op\": \"at_least\"|\"at_most\", \"value\", \"by_days\": 1-60, \"confidence\": low|medium|high}. The code records the baseline and grades it; you never grade your own predictions.",
-			InputSchema: schema(map[string]any{"proposal": map[string]any{"type": "object"}}, "proposal")},
+			InputSchema: schema(map[string]any{"proposal": map[string]any{"type": "object"},
+				"run_id": str("run_id from this run's briefing (required when this MCP session did not call ops_get_briefing)")}, "proposal")},
 			s.handleSubmit, dw},
 		{&mcp.Tool{Name: "ops_experiment_note", Description: "Append a dated note with today's numbers to an experiment log.",
 			InputSchema: schema(map[string]any{"exp_id": str("e.g. EXP-001"), "note": str("short note with numbers")}, "exp_id", "note")},
@@ -153,6 +154,7 @@ func (s *Service) Register(r Registrar) []string {
 				"subject":  str("one line"),
 				"details":  str("what happened, which channel/peer, numbers, what to check first"),
 				"severity": map[string]any{"type": "string", "enum": []string{"info", "warning", "critical"}},
+				"run_id":   str("run_id from this run's briefing (optional)"),
 			}, "subject", "details", "severity")},
 			s.handleFlag, all},
 	}
@@ -229,6 +231,24 @@ func (s *Service) currentJob() (ops.Job, string, bool) {
 	return s.job, s.runID, s.job != ""
 }
 
+// resolveRun finds the run a call belongs to: the run_id passed by the
+// agent (which may have been started on another MCP session, e.g. after a
+// reconnect), otherwise the run this session started. A run_id is needed
+// only when the session did not call ops_get_briefing itself.
+func (s *Service) resolveRun(given string) (ops.Job, string, error) {
+	job, runID, ok := s.currentJob()
+	if given == "" || given == runID {
+		if !ok {
+			return "", "", fmt.Errorf("no run in this session: call ops_get_briefing first, or pass run_id from this run's briefing")
+		}
+		return job, runID, nil
+	}
+	if o, found := s.cfg.Queue.LoadOpenRun(given, s.cfg.Now()); found {
+		return ops.Job(o.Job), o.RunID, nil
+	}
+	return "", "", fmt.Errorf("run_id %q is not an open run (unknown, already ended, or older than %s): call ops_get_briefing to start a new run", given, ops.OpenRunMaxAge)
+}
+
 // ------------------------------------------------------------- handlers
 
 func (s *Service) handleBriefing(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -251,6 +271,9 @@ func (s *Service) handleBriefing(ctx context.Context, req *mcp.CallToolRequest) 
 	s.mu.Lock()
 	s.job, s.runID, s.submitted = ops.Job(job), b.RunID, 0
 	s.mu.Unlock()
+	if err := s.cfg.Queue.StartRun(ops.OpenRun{RunID: b.RunID, Job: job, StartedAt: s.cfg.Now().UTC()}); err != nil {
+		b.Warnings = append(b.Warnings, "run state not saved ("+err.Error()+"): keep using this MCP session until ops_end_run")
+	}
 	return okJSON(b)
 }
 
@@ -270,16 +293,18 @@ func (s *Service) handleInstructions(ctx context.Context, req *mcp.CallToolReque
 
 func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	a := args(req)
-	job, runID, ok := s.currentJob()
-	if !ok {
-		job = ops.Job(s.cfg.Profile)
-	}
 	given := strArg(a, "run_id")
 	if !strings.HasPrefix(given, "run-") {
 		return fail("run_id must be the run_id from the briefing (starts with \"run-\")")
 	}
-	if runID != "" && given != runID {
-		return fail("run_id %q does not match this run (%q)", given, runID)
+	job, _, err := s.resolveRun(given)
+	if err != nil {
+		if _, _, ok := s.currentJob(); ok {
+			return fail("%v", err)
+		}
+		// No briefing in this session and no open run: still save the
+		// summary so the next run sees it.
+		job = ops.Job(s.cfg.Profile)
 	}
 	summary := strArg(a, "summary")
 	if summary == "" || len(summary) > 1500 {
@@ -304,6 +329,7 @@ func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*
 	if err := s.cfg.Queue.SaveRun(rec); err != nil {
 		return fail("could not save run: %v", err)
 	}
+	s.cfg.Queue.EndOpenRun(given)
 	return okJSON(map[string]any{"saved": true, "run_id": given})
 }
 
@@ -573,6 +599,11 @@ func (s *Service) handleFlag(ctx context.Context, req *mcp.CallToolRequest) (*mc
 		return fail("subject must be <=200 and details <=4000 characters")
 	}
 	_, runID, _ := s.currentJob()
+	if g := strArg(args(req), "run_id"); g != "" {
+		if _, r, err := s.resolveRun(g); err == nil {
+			runID = r
+		}
+	}
 	path, err := s.cfg.Queue.SaveFlag(ops.Flag{TS: s.cfg.Now().UTC(), RunID: runID,
 		Subject: subj, Details: det, Severity: sev, Source: "agent"})
 	if err != nil {
@@ -582,9 +613,9 @@ func (s *Service) handleFlag(ctx context.Context, req *mcp.CallToolRequest) (*mc
 }
 
 func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	job, runID, ok := s.currentJob()
-	if !ok {
-		return fail("call ops_get_briefing first")
+	job, runID, err := s.resolveRun(strArg(args(req), "run_id"))
+	if err != nil {
+		return fail("%v", err)
 	}
 	if s.halted() {
 		return fail("HALT is set: do not submit proposals; call ops_end_run")
@@ -594,9 +625,14 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		return fail("proposal must be a JSON object")
 	}
 	max := s.cfg.Limits.MaxProposals(job)
-	s.mu.Lock()
-	n := s.submitted
-	s.mu.Unlock()
+	// The count is per run (kept with the open run), not per session, so a
+	// reconnect does not reset it.
+	n := s.cfg.Queue.CountSubmitted(runID, 0)
+	if n < 0 {
+		s.mu.Lock()
+		n = s.submitted
+		s.mu.Unlock()
+	}
 	if n >= max {
 		return fail("max_proposals_per_run (%d) reached: stop submitting and call ops_end_run", max)
 	}
@@ -724,6 +760,9 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 	s.submitted++
 	left := max - s.submitted
 	s.mu.Unlock()
+	if c := s.cfg.Queue.CountSubmitted(runID, 1); c >= 0 {
+		left = max - c
+	}
 	return okJSON(map[string]any{
 		"status": "accepted_for_review", "id": p.ID, "type": p.Type,
 		"decision": p.Decision, "action": p.Action, "proposals_left": left,

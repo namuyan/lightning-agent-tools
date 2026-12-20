@@ -98,6 +98,9 @@ func (e *Executor) applyFeePolicy(p ops.Proposal) string {
 		return "error"
 	}
 	rec := ops.FeePolicyRecord{Policy: pol, SHA: pol.SHA(), ProposalID: p.ID, ApprovedAt: e.now().UTC()}
+	if p.Source == "human" {
+		rec.Source = "human"
+	}
 	if err := ops.WriteJSON(e.FeePolicyFile, rec, 0o640); err != nil {
 		e.ledger(p, "error", "could not save the fee policy", err.Error(), 0, 0)
 		return "error"
@@ -316,6 +319,18 @@ func (r *FeePolicyRunner) Run(ctx context.Context) (ops.FeePolicyRun, error) {
 			Target: ops.Target{ChanID: c.ChanID}, Action: map[string]any{"fee_ppm": c.FeeNew}}
 		e.ledger(p, verdict, fmt.Sprintf("fee policy %s, band %s", rec.SHA, c.Band),
 			fmt.Sprintf("fee_ppm %d -> %d", c.FeeNow, c.FeeNew), 0, 0)
+	}
+	// A table the owner wrote is the owner's action: the agent's
+	// predictions on the channels whose fee it changed are voided. A table
+	// the agent proposed (and the owner approved) is the agent's decision.
+	if verdict == "executed" && rec.Source == "human" && len(run.Changes) > 0 {
+		chans := make([]string, len(run.Changes))
+		for i, c := range run.Changes {
+			chans[i] = c.ChanID
+		}
+		if _, err := e.Store.VoidForOwnerAction(chans, run.At.Unix(), "owner fee policy "+rec.SHA); err != nil {
+			e.logf("fee policy: voiding predictions failed: %v", err)
+		}
 	}
 	r.notifyRun(run)
 	return finish()

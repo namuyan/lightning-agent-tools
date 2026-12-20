@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -287,6 +288,83 @@ func (q *Queue) LastRun(job string) *RunRecord {
 		}
 	}
 	return best
+}
+
+// OpenRun is a run between ops_get_briefing and ops_end_run. It is kept on
+// disk so that a run can continue on another MCP session (a client that
+// reconnects mid-run) by passing its run_id.
+type OpenRun struct {
+	RunID     string    `json:"run_id"`
+	Job       string    `json:"job"`
+	StartedAt time.Time `json:"started_at"`
+	Submitted int       `json:"submitted"` // proposals submitted in this run
+}
+
+// OpenRunMaxAge is how long a started run may be continued.
+const OpenRunMaxAge = 6 * time.Hour
+
+// openRunMu serialises updates of open-run files within one process (all
+// MCP sessions of a server share it).
+var openRunMu sync.Mutex
+
+func (q *Queue) openRunPath(runID string) string {
+	return filepath.Join(q.StateDir, "open", runID+".json")
+}
+
+// StartRun records a run started by ops_get_briefing and removes open runs
+// that are too old to continue.
+func (q *Queue) StartRun(r OpenRun) error {
+	openRunMu.Lock()
+	defer openRunMu.Unlock()
+	dir := filepath.Join(q.StateDir, "open")
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		var o OpenRun
+		if ReadJSON(filepath.Join(dir, e.Name()), &o) == nil && r.StartedAt.Sub(o.StartedAt) > OpenRunMaxAge {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+	return WriteJSON(q.openRunPath(r.RunID), r, 0o640)
+}
+
+// LoadOpenRun returns an open run that may still be continued.
+func (q *Queue) LoadOpenRun(runID string, now time.Time) (OpenRun, bool) {
+	var o OpenRun
+	if !strings.HasPrefix(runID, "run-") || strings.ContainsAny(runID, "/\\") {
+		return o, false
+	}
+	openRunMu.Lock()
+	defer openRunMu.Unlock()
+	if ReadJSON(q.openRunPath(runID), &o) != nil || now.Sub(o.StartedAt) > OpenRunMaxAge {
+		return o, false
+	}
+	return o, true
+}
+
+// CountSubmitted adds delta to an open run's proposal count and returns the
+// new count. A run without a file (e.g. a local test server) returns -1.
+func (q *Queue) CountSubmitted(runID string, delta int) int {
+	openRunMu.Lock()
+	defer openRunMu.Unlock()
+	var o OpenRun
+	path := q.openRunPath(runID)
+	if ReadJSON(path, &o) != nil {
+		return -1
+	}
+	if delta != 0 {
+		o.Submitted += delta
+		if WriteJSON(path, o, 0o640) != nil {
+			return -1
+		}
+	}
+	return o.Submitted
+}
+
+// EndOpenRun removes the open-run file once ops_end_run saved the run.
+func (q *Queue) EndOpenRun(runID string) {
+	openRunMu.Lock()
+	defer openRunMu.Unlock()
+	_ = os.Remove(q.openRunPath(runID))
 }
 
 // Flag is a message for the human.

@@ -113,6 +113,17 @@ func (s *Store) AgentStartedRebalance(chanID string, ts int64) bool {
 	return n > 0
 }
 
+// PolicyChangeExplained reports whether lnops changed our policy on chanID
+// between from and to: an executed fee / inbound / max_htlc change (from a
+// proposal or a charge-lnd run) or an experiment start or stop.
+func (s *Store) PolicyChangeExplained(chanID string, from, to int64) bool {
+	var n int
+	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM ledger WHERE chan_id=? AND verdict='executed' AND ts BETWEEN ? AND ?
+		AND type IN ('fee_update','inbound_fee_update','max_htlc_update','experiment_start','experiment_stop')`,
+		chanID, from, to).Scan(&n)
+	return n > 0
+}
+
 // ChannelsOfPeer returns the channels with a peer seen in the last day of
 // snapshots.
 func (s *Store) ChannelsOfPeer(pubkey string) ([]string, error) {

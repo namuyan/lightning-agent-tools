@@ -1,9 +1,9 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.8 (2026-12-20: the owner's own Loop / rebalance costs are outside your budget and void overlapping predictions)
+Version: 1.9 (2026-12-20: run_id across MCP sessions, sha256 rule, owner fee changes void predictions)
 Read all of it at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
-**Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again.
+**Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again **once**; if it still differs, continue with that copy and mention it in `open_items`. The `sha256` is always that of the whole file, also when you ask for one job's sections, so the two values are comparable.
 
 In a scheduled run, call `ops_get_instructions(job=<your job>)`: you get only the sections that job needs (`omitted_sections` lists the rest). In a chat with the owner, call it without `job` to get the whole file.
 
@@ -73,6 +73,7 @@ STEP 3  Submit proposals / notes / flags (only what the todo asks for)
 STEP 4  ops_end_run(run_id, summary, open_items) ← always last
 ```
 
+- **Keep the run together.** `ops_get_briefing` starts the run and gives a `run_id`. Pass that `run_id` to `ops_submit_proposal`, `ops_flag_for_human` and `ops_end_run`. Within one MCP session the server remembers the run; if your client reconnects (a new MCP session), only the `run_id` connects the calls to the run. Without it a new session gets "no run in this session". A run can be continued for 6 hours. The proposal limit counts per run, not per session.
 - The briefing tells you **which job** you are running, **what to do** (`todo`), and **what you are allowed to do** (`allowed_actions`, `limits`).
 - If a tool returns an error, read the error message, fix the one thing it names, and retry. **Retry at most 2 times.** If it still fails, write it in `open_items` and move on.
 - If the briefing contains `"halt": true`, do only STEP 4 with summary "Halted by operator."
@@ -195,7 +196,7 @@ Rules:
 - Before predicting, look at `briefing.predictions.scorecard_30d.notes` and the channel card's `predictions` (your past predictions for that channel and how they ended). Do not repeat a kind of prediction that keeps missing.
 - A `skip` may carry a prediction too: what you expect if nothing is done (for example `local_ratio at_most 0.1` on a draining channel). These are graded the same way and are the only predictions graded while the node is in dry-run.
 - A proposal that never takes effect (dry-run, rejected, error) has its prediction marked `void`. That is not counted against you.
-- When the owner moves liquidity by hand (a Loop or rebalance that lnops did not start), your predictions on those channels whose period contains that moment are marked `void` with the note `owner action during the period`. Do not treat the jump in balance as an effect of your own actions.
+- When the owner acts on a channel outside your proposals, your predictions on that channel whose period contains that moment are marked `void` (note `owner action during the period: ...`). This covers: a Loop or rebalance that lnops did not start; a fee table the owner wrote himself (only the channels whose fee it changed); and any fee change made outside lnops (lncli, LNDg, Alby Hub, ...). It does **not** cover a fee table you proposed and the owner approved: that is your decision and is graded normally. Do not treat such a jump in balance or fee as an effect of your own actions.
 
 <!-- jobs: daily,weekly -->
 ### 5.2 The free-form way (weekly job only; `experiment_stop` and `fee_policy_update` also in daily)

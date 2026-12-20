@@ -88,4 +88,25 @@ func TestOwnerLiquidityActions(t *testing.T) {
 	if !rw.AgentStartedRebalance(ok2, now.Unix()) || rw.AgentStartedRebalance(ok1, now.Unix()) {
 		t.Fatal("the marked rebalance must count as the agent's, on that channel only")
 	}
+
+	// A fee change on our side is explained by an executed fee change in the
+	// ledger (proposal or charge-lnd run); anything else came from outside.
+	ts := now.Unix()
+	if rw.PolicyChangeExplained(ok1, ts-3600, ts) {
+		t.Fatal("no fee change was executed")
+	}
+	if err := rw.InsertLedger(ops.LedgerEntry{TS: ts - 1800, ProposalID: "fpr-x-" + ok1, Type: ops.ActionFeeUpdate,
+		ChanID: ok1, Verdict: "dry_run"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if rw.PolicyChangeExplained(ok1, ts-3600, ts) {
+		t.Fatal("a dry-run row changes nothing on the node")
+	}
+	if err := rw.InsertLedger(ops.LedgerEntry{TS: ts - 1200, ProposalID: "fpr-y-" + ok1, Type: ops.ActionFeeUpdate,
+		ChanID: ok1, Verdict: "executed"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !rw.PolicyChangeExplained(ok1, ts-3600, ts) || rw.PolicyChangeExplained(ok2, ts-3600, ts) {
+		t.Fatal("the executed charge-lnd change must explain ok1 only")
+	}
 }

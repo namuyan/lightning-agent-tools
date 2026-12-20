@@ -297,7 +297,60 @@ func (c *Collector) Policies(ctx context.Context) error {
 			}})
 		}
 	}
-	return c.Store.InsertPolicies(ts, rows)
+	// Compare our side with the last snapshot before storing the new one.
+	type change struct {
+		chanID, what string
+		from         int64
+	}
+	var changes []change
+	for _, r := range rows {
+		if r.Side != "local" {
+			continue
+		}
+		prev, ok := c.Store.LatestPolicy(r.ChanID, "local")
+		if !ok {
+			continue
+		}
+		if d := policyDiff(prev, r.Policy); d != "" {
+			changes = append(changes, change{r.ChanID, d, prev.TS})
+		}
+	}
+	if err := c.Store.InsertPolicies(ts, rows); err != nil {
+		return err
+	}
+	// A change that lnops did not make (no executed fee change, charge-lnd
+	// run or experiment in the ledger since the last snapshot) was made by
+	// the owner or another tool (lncli, LNDg, Alby Hub, a forgotten cron
+	// job). It voids the agent's predictions on that channel and is
+	// reported once, so that a second fee manager does not go unnoticed.
+	for _, ch := range changes {
+		if c.Store.PolicyChangeExplained(ch.chanID, ch.from-600, ts) {
+			continue
+		}
+		n, err := c.Store.VoidForOwnerAction([]string{ch.chanID}, ts, "fee changed outside lnops")
+		if err != nil {
+			c.logf("void predictions for %s: %v", ch.chanID, err)
+		}
+		c.alert(fmt.Sprintf("feechange:%s:%d", ch.chanID, ts), "fee_changed_outside", ch.chanID,
+			fmt.Sprintf("Our policy changed outside lnops: %s. Made by hand or by another tool (lncli, LNDg, Alby Hub, cron)? Predictions voided: %d.", ch.what, n), nil)
+	}
+	return nil
+}
+
+// policyDiff describes the fee fields that differ between two snapshots of
+// our policy ("" when none do).
+func policyDiff(a, b ops.Policy) string {
+	var d []string
+	add := func(name string, x, y int64) {
+		if x != y {
+			d = append(d, fmt.Sprintf("%s %d -> %d", name, x, y))
+		}
+	}
+	add("fee_ppm", a.FeePPM, b.FeePPM)
+	add("base_fee_msat", a.BaseFeeMsat, b.BaseFeeMsat)
+	add("inbound_fee_ppm", a.InboundFeePPM, b.InboundFeePPM)
+	add("inbound_base_fee_msat", a.InboundBaseFeeMsat, b.InboundBaseFeeMsat)
+	return strings.Join(d, ", ")
 }
 
 // Closed records closed channels and alerts on closes started by the peer.
