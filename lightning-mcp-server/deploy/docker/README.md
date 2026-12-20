@@ -97,6 +97,16 @@ docker compose logs --since 1h feepolicy
 1. `.env` の `LNOPS_FORCE_DRY_RUN=1` → `0` にして `docker compose up -d`
 2. `/opt/lnops/config/guardrails.yaml` の `dry_run: true` → `false`
 
+### 手数料の表（charge-lnd）だけ本番にする
+
+提案・Loop は dry-run のまま、承認済みの表だけを実際に適用する。こちらも二重。
+
+1. `.env` に `LNOPS_FEEPOLICY_FORCE_DRY_RUN=0` を足して `docker compose up -d`
+2. `/opt/lnops/config/guardrails.yaml` に `fee_policy_dry_run: false` を足す（`dry_run: true` はそのまま）
+3. 確認：`docker compose exec feepolicy lnops execute fee-policy run` → ログに `charge-lnd (dry_run=false)`、Telegram の `/status` に `fee_policy_dry_run=false`
+
+戻すときはどちらか一方を元に戻す。
+
 ## MCP サーバーの単体テスト
 
 ```bash

@@ -4,7 +4,8 @@
 # Thin wrapper around lightning-mcp-server. lnd credentials come from the
 # environment (LND_GRPC_HOST, LND_TLS_CERT, LND_MACAROON), which the binary
 # reads itself. For execute and notify this adds the Loop flags when the
-# Loop files are mounted, and --dry-run when LNOPS_FORCE_DRY_RUN=1, so that
+# Loop files are mounted, --dry-run when LNOPS_FORCE_DRY_RUN=1 and
+# --fee-policy-dry-run unless LNOPS_FEEPOLICY_FORCE_DRY_RUN=0, so that
 # `docker compose exec execute lnops execute approve <id>` needs no flags.
 set -eu
 
@@ -41,6 +42,12 @@ case "$mode" in
     fi
     if [ "${LNOPS_FORCE_DRY_RUN:-0}" = "1" ]; then
       extra="$extra --dry-run"
+    fi
+    # charge-lnd (the approved fee table) has its own switch; unset means
+    # dry-run. It changes fees only when this is 0 and guardrails.yaml has
+    # fee_policy_dry_run: false.
+    if [ "${LNOPS_FEEPOLICY_FORCE_DRY_RUN:-1}" != "0" ]; then
+      extra="$extra --fee-policy-dry-run"
     fi
     # Paths contain no spaces; word splitting of $extra is intended.
     # shellcheck disable=SC2086

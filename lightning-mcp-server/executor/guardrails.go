@@ -18,6 +18,14 @@ type Guardrails struct {
 	// DryRun records what would happen without touching the node.
 	// Defaults to true; set false only after a dry-run week (§17.5).
 	DryRun bool `yaml:"dry_run" json:"dry_run"`
+	// FeePolicyDryRun lets charge-lnd (the approved fee table) leave
+	// dry-run on its own while proposals and Loop stay in dry-run. Unset, it
+	// follows dry_run. charge-lnd changes fees only when this is false AND
+	// the wrapper did not pass --fee-policy-dry-run
+	// (LNOPS_FEEPOLICY_FORCE_DRY_RUN=0 in .env).
+	FeePolicyDryRun *bool `yaml:"fee_policy_dry_run,omitempty" json:"fee_policy_dry_run,omitempty"`
+	// FeeForceDry is set by --fee-policy-dry-run.
+	FeeForceDry bool `yaml:"-" json:"-"`
 
 	Limits ops.Limits           `yaml:"limits" json:"limits"`
 	Health ops.HealthThresholds `yaml:"health" json:"health"`
@@ -161,4 +169,16 @@ func (g Guardrails) Validate() error {
 		}
 	}
 	return nil
+}
+
+// FeeDryRun reports whether charge-lnd runs (and fee table approvals) are
+// dry runs.
+func (g Guardrails) FeeDryRun() bool {
+	if g.FeeForceDry {
+		return true
+	}
+	if g.FeePolicyDryRun != nil {
+		return *g.FeePolicyDryRun
+	}
+	return g.DryRun
 }

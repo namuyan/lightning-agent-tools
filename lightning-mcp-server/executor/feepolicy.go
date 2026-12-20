@@ -111,7 +111,7 @@ func (e *Executor) applyFeePolicy(p ops.Proposal) string {
 		}
 	}
 	verdict, reason := "executed", "fee policy saved; charge-lnd applies it at its next run"
-	if e.G.DryRun {
+	if e.G.FeeDryRun() {
 		verdict, reason = "dry_run", "fee policy saved; charge-lnd runs in dry-run (reports only)"
 	}
 	e.ledger(p, verdict, reason, "policy "+rec.SHA, 0, 0)
@@ -203,7 +203,7 @@ type FeePolicyRunner struct {
 // Run performs one run and records it (ledger, state, notification).
 func (r *FeePolicyRunner) Run(ctx context.Context) (ops.FeePolicyRun, error) {
 	e := r.E
-	run := ops.FeePolicyRun{At: e.now().UTC(), DryRun: e.G.DryRun, Changes: []ops.FeeSim{}}
+	run := ops.FeePolicyRun{At: e.now().UTC(), DryRun: e.G.FeeDryRun(), Changes: []ops.FeeSim{}}
 	finish := func() (ops.FeePolicyRun, error) {
 		r.save(run)
 		return run, nil
@@ -271,8 +271,8 @@ func (r *FeePolicyRunner) Run(ctx context.Context) (ops.FeePolicyRun, error) {
 		e.notify("warning", "charge-lnd の設定の確認に失敗しました", run.Error)
 		return finish()
 	}
-	out, err := r.Charge.Run(ctx, f.Name(), false, e.G.DryRun)
-	e.logf("charge-lnd (dry_run=%v):\n%s", e.G.DryRun, tail(out))
+	out, err := r.Charge.Run(ctx, f.Name(), false, e.G.FeeDryRun())
+	e.logf("charge-lnd (dry_run=%v):\n%s", e.G.FeeDryRun(), tail(out))
 	if err != nil {
 		run.Error = fmt.Sprintf("charge-lnd failed: %v: %s", err, tail(out))
 		e.notify("warning", "charge-lnd の実行に失敗しました", run.Error)
@@ -283,7 +283,7 @@ func (r *FeePolicyRunner) Run(ctx context.Context) (ops.FeePolicyRun, error) {
 	for _, s := range sims {
 		band[s.ChanID] = s.Band
 	}
-	if e.G.DryRun {
+	if e.G.FeeDryRun() {
 		for _, s := range sims {
 			if s.Change {
 				run.Changes = append(run.Changes, s)
@@ -310,7 +310,7 @@ func (r *FeePolicyRunner) Run(ctx context.Context) (ops.FeePolicyRun, error) {
 	}
 
 	verdict := "executed"
-	if e.G.DryRun {
+	if e.G.FeeDryRun() {
 		verdict = "dry_run"
 	}
 	stamp := run.At.Format("20060102T1504")

@@ -71,6 +71,7 @@ services:
       LOOP_TLS_CERT: /loop/tls.cert
       LOOP_MACAROON: /loop/loop.macaroon
       LNOPS_FORCE_DRY_RUN: ${LNOPS_FORCE_DRY_RUN:-1}
+      LNOPS_FEEPOLICY_FORCE_DRY_RUN: ${LNOPS_FEEPOLICY_FORCE_DRY_RUN:-1}
       LNDG_URL: ${LNDG_URL:-}
       LNDG_USER: ${LNDG_USER:-}
       LNDG_PASSWORD_FILE: ${LNDG_PASSWORD_FILE:-}
@@ -135,6 +136,7 @@ services:
       LND_TLS_CERT: /secrets/tls.cert
       LND_MACAROON: /secrets/executor.macaroon
       LNOPS_FORCE_DRY_RUN: ${LNOPS_FORCE_DRY_RUN:-1}
+      LNOPS_FEEPOLICY_FORCE_DRY_RUN: ${LNOPS_FEEPOLICY_FORCE_DRY_RUN:-1}
     command: ["lnops", "execute", "fee-policy", "schedule", "--at=${LNOPS_FEEPOLICY_AT:-01:00,09:00,17:00}"]
     volumes:
       - ${LNOPS_DIR:-/opt/lnops}/data:/opt/lnops/data

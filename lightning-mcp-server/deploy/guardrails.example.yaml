@@ -5,6 +5,9 @@
 
 # Keep true until the dry-run week (PROJECT.md §17.5) has been reviewed.
 dry_run: true
+# charge-lnd (the approved fee table) only. Unset = follows dry_run. Live needs
+# false here AND LNOPS_FEEPOLICY_FORCE_DRY_RUN=0 in .env.
+# fee_policy_dry_run: false
 
 limits:
   max_proposals_daily: 5

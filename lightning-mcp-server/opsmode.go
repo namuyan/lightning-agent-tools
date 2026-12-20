@@ -345,7 +345,7 @@ type execFlags struct {
 	dbPath, queueDir, approvals, haltFile, guardrails, stateDir string
 	loopURL, loopCert, loopMac                                  string
 	feePolicyFile, maintenance, chargeLnd, feeAt                string
-	forceDry                                                    bool
+	forceDry, feeForceDry                                       bool
 	lnd                                                         lndFlags
 }
 
@@ -360,6 +360,7 @@ func (f *execFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.loopCert, "loop-tlscert", "", "loopd tls.cert (enables Loop)")
 	fs.StringVar(&f.loopMac, "loop-macaroon", "", "loopd loop.macaroon (enables Loop)")
 	fs.BoolVar(&f.forceDry, "dry-run", false, "force dry-run regardless of guardrails.yaml")
+	fs.BoolVar(&f.feeForceDry, "fee-policy-dry-run", false, "force charge-lnd runs (the fee table) into dry-run regardless of guardrails.yaml")
 	fs.StringVar(&f.feePolicyFile, "fee-policy-file", "/opt/lnops/approvals/fee_policy.json", "approved fee policy (written on approval)")
 	fs.StringVar(&f.maintenance, "maintenance-file", "/opt/lnops/control/MAINTENANCE", "fee-policy runs are skipped while this file exists")
 	fs.StringVar(&f.chargeLnd, "charge-lnd", "charge-lnd", "charge-lnd program")
@@ -375,6 +376,9 @@ func (f *execFlags) build(withNode bool) (*executor.Executor, func(), error) {
 	}
 	if f.forceDry {
 		g.DryRun = true
+	}
+	if f.feeForceDry {
+		g.FeeForceDry = true
 	}
 	store, err := ops.Open(f.dbPath, false)
 	if err != nil {
@@ -586,8 +590,8 @@ func (c commander) Status() string {
 	defer cleanup()
 	b, _ := e.Store.Budget(e.G.Limits.FixedMarginSat)
 	ps, _ := e.ListPending()
-	return fmt.Sprintf("halt=%v dry_run=%v pending_approvals=%d\nbudget: %d/%d sat used by the agent (30d), owner %d sat (30d), net 90d %d sat",
-		e.Halted(), e.G.DryRun, len(ps), b.Spent30dSat, b.MonthBudgetSat, b.OwnerSpent30dSat, b.Net90dSat)
+	return fmt.Sprintf("halt=%v dry_run=%v fee_policy_dry_run=%v pending_approvals=%d\nbudget: %d/%d sat used by the agent (30d), owner %d sat (30d), net 90d %d sat",
+		e.Halted(), e.G.DryRun, e.G.FeeDryRun(), len(ps), b.Spent30dSat, b.MonthBudgetSat, b.OwnerSpent30dSat, b.Net90dSat)
 }
 
 func runNotify(argv []string) error {
