@@ -167,6 +167,7 @@ func (k *KB) List() []string {
 //	<queue>/            new proposals (*.json), written by serve
 //	<queue>/done/       processed by execute
 //	<state>/runs/       ops_end_run summaries
+//	<state>/diary/      the owner's diary (diary.go); no tool reads it
 //	<state>/flags/      ops_flag_for_human messages
 //	<state>/alerts/     alerts raised by collect
 type Queue struct {
@@ -270,6 +271,15 @@ type RunRecord struct {
 // SaveRun stores a run record.
 func (q *Queue) SaveRun(r RunRecord) error {
 	return WriteJSON(filepath.Join(q.StateDir, "runs", r.RunID+".json"), r, 0o640)
+}
+
+// LoadRun returns the record of an ended run.
+func (q *Queue) LoadRun(runID string) (RunRecord, bool) {
+	var r RunRecord
+	if _, _, ok := ParseRunID(runID); !ok {
+		return r, false
+	}
+	return r, ReadJSON(filepath.Join(q.StateDir, "runs", runID+".json"), &r) == nil
 }
 
 // LastRun returns the most recent run record for a job (nil if none).

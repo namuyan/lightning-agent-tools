@@ -89,6 +89,11 @@ func (w *Watcher) say(ctx context.Context, text string) {
 
 func (w *Watcher) handleCallback(ctx context.Context, cq *tgCallback) {
 	kind, id, ok := strings.Cut(cq.Data, ":")
+	if ok && kind == "dy" {
+		w.answer(ctx, cq, "")
+		w.sendDiary(ctx, id)
+		return
+	}
 	if !ok || !validProposalID(id) {
 		w.answer(ctx, cq, "不明なボタンです")
 		return

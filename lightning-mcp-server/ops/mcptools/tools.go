@@ -100,11 +100,12 @@ func (s *Service) Register(r Registrar) []string {
 			InputSchema: schema(map[string]any{"job": map[string]any{"type": "string", "enum": []string{"daily", "weekly", "alert"}}}, "job")},
 			s.handleBriefing, all},
 		{&mcp.Tool{Name: "ops_end_run",
-			Description: "ALWAYS CALL LAST. Saves a 3-6 sentence summary and short open_items for the next run.",
+			Description: "ALWAYS CALL LAST. Saves a 3-6 sentence summary and short open_items (English) for the next run, and diary_ja (Japanese) for the owner's diary. Safe to call again with the same run_id: it replaces what this run saved.",
 			InputSchema: schema(map[string]any{
 				"run_id":     str("run_id from the briefing"),
 				"summary":    str("3-6 short sentences"),
 				"open_items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"diary_ja":   str("the owner's diary entry for this run: Japanese Markdown, a few short paragraphs under the headings 何を見たか / 何をしたか / 見立て, at most 4000 characters (AGENT.md 7.1). Required for daily and weekly"),
 			}, "run_id", "summary")},
 			s.handleEndRun, all},
 		{&mcp.Tool{Name: "ops_get_channel",
@@ -294,17 +295,19 @@ func (s *Service) handleInstructions(ctx context.Context, req *mcp.CallToolReque
 func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	a := args(req)
 	given := strArg(a, "run_id")
-	if !strings.HasPrefix(given, "run-") {
-		return fail("run_id must be the run_id from the briefing (starts with \"run-\")")
+	job, _, valid := ops.ParseRunID(given)
+	if !valid {
+		return fail("run_id must be the run_id from the briefing (like \"run-20261221-1830-daily\")")
 	}
-	job, _, err := s.resolveRun(given)
-	if err != nil {
+	// The job comes from the run_id, so a call on a new session after the
+	// run ended (a resend) cannot store the run under another job.
+	prev, ended := s.cfg.Queue.LoadRun(given)
+	if _, _, err := s.resolveRun(given); err != nil && !ended {
 		if _, _, ok := s.currentJob(); ok {
 			return fail("%v", err)
 		}
 		// No briefing in this session and no open run: still save the
 		// summary so the next run sees it.
-		job = ops.Job(s.cfg.Profile)
 	}
 	summary := strArg(a, "summary")
 	if summary == "" || len(summary) > 1500 {
@@ -324,13 +327,49 @@ func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*
 	if len(items) > 20 {
 		return fail("open_items has %d entries; keep at most 20 short items", len(items))
 	}
-	rec := ops.RunRecord{RunID: given, Job: string(job), EndedAt: s.cfg.Now().UTC(),
+	now := s.cfg.Now().UTC()
+	if ended && !prev.EndedAt.IsZero() {
+		now = prev.EndedAt // a resend: the run ended the first time
+	}
+	rec := ops.RunRecord{RunID: given, Job: string(job), EndedAt: now,
 		Summary: summary, OpenItems: items, Instructions: ops.InstructionsInfoOf(s.cfg.InstructionsPath)}
 	if err := s.cfg.Queue.SaveRun(rec); err != nil {
 		return fail("could not save run: %v", err)
 	}
 	s.cfg.Queue.EndOpenRun(given)
-	return okJSON(map[string]any{"saved": true, "run_id": given})
+	res := map[string]any{"saved": true, "run_id": given}
+	if w := s.saveDiary(given, job, now, strArg(a, "diary_ja")); len(w) > 0 {
+		res["warnings"] = w
+	}
+	return okJSON(res)
+}
+
+// saveDiary writes the run's entry in the owner's diary. The run itself is
+// already saved: a diary problem is only a warning. A resend keeps the facts
+// of the first call, and its text when the new call has none.
+func (s *Service) saveDiary(runID string, job ops.Job, now time.Time, text string) []string {
+	var warnings []string
+	d := ops.NewDiary(s.cfg.Queue.StateDir)
+	e, exists := d.Entry(runID)
+	if !exists {
+		since := s.cfg.Queue.DiarySince(runID, now)
+		e = ops.DiaryEntry{RunID: runID, EndedAt: now, Since: since,
+			Facts: ops.BuildDiaryFacts(ops.DiaryFactsInput{Store: s.cfg.Store, Queue: s.cfg.Queue, KB: s.cfg.KB,
+				RunID: runID, Since: since, Now: now, Limits: s.cfg.Limits, Loc: d.Loc})}
+	}
+	if body, cut := ops.CleanDiaryBody(text); body != "" {
+		e.Body, e.Truncated = body, cut
+		if cut {
+			warnings = append(warnings, fmt.Sprintf("diary_ja was cut at %d characters; keep it shorter next time (no need to resend)", ops.MaxDiaryRunes))
+		}
+	}
+	if err := d.Save(e); err != nil {
+		return append(warnings, "the run is saved, but the diary is not: "+err.Error())
+	}
+	if e.Body == "" && job != ops.JobAlert && !s.halted() {
+		warnings = append(warnings, "the run is saved, but diary_ja is empty: call ops_end_run once more with the same run_id, summary, open_items and a diary_ja in Japanese for the owner (AGENT.md 7.1)")
+	}
+	return warnings
 }
 
 func (s *Service) handleChannel(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {

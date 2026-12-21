@@ -249,7 +249,12 @@ func (w *Watcher) dispatch(ctx context.Context, up tgUpdate) {
 	if w.handleReasonReply(ctx, up.Message) {
 		return
 	}
-	reply := w.handle(ctx, strings.TrimSpace(up.Message.Text))
+	text := strings.TrimSpace(up.Message.Text)
+	if f := strings.Fields(text); len(f) > 0 && strings.SplitN(f[0], "@", 2)[0] == "/diary" {
+		w.sendDiary(ctx, strings.Join(f[1:], " "))
+		return
+	}
+	reply := w.handle(ctx, text)
 	if reply != "" {
 		if err := w.N.telegramSend(ctx, reply); err != nil {
 			w.logf("telegram reply: %v", err)
@@ -300,6 +305,7 @@ func (w *Watcher) handle(ctx context.Context, text string) string {
 		return w.Cmd.Status()
 	case "/help", "/start":
 		return "/list, /approve <id>, /reject <id> <reason>, /halt [reason], /status\n" +
+			"/diary: 最新の日誌、/diary 12-21: その日の日誌、/diary list: 一覧\n" +
 			"承認待ちのメッセージには「承認」「却下」のボタンも付きます（承認は確認のあと実行、却下は理由を返信）。"
 	}
 	return "unknown command; /help"

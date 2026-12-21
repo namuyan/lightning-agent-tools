@@ -127,6 +127,15 @@ docker compose logs --since 1h feepolicy
 
 戻すときはどちらか一方を元に戻す。
 
+## 日誌
+
+エージェントの実行ごとの記録。Telegram で `/diary`（最新の日）、`/diary 12-21`、`/diary 昨日`、`/diary list`（直近30日の一覧。実行がなかった日も出る）。サーバーから自動では送らない。
+
+- 保存先は `/opt/lnops/agent/state/diary/`：`YYYY-MM-DD.md` と `index.md`（コンソールで `less` でも読める）、元データは `entries/*.json`。Markdown は毎回 `entries/` から作り直すので、手で直しても次の書き込みで戻る
+- 本文はエージェント（`ops_end_run` の `diary_ja`）、「事実欄」はサーバーが ops.db から書く。`run_id` ごとに1件で、再送しても増えない
+- エージェントが日誌を読み返すツールはない（kb の外に置いている）
+- Loop の費用は `quotes` が6時間ごとに同期するので、流動性の操作だけは前回の実行の6時間前から載せる（同じ操作が2日続けて載ることがある）
+
 ## MCP サーバーの単体テスト
 
 ```bash

@@ -51,7 +51,7 @@ and two `go.mod` lines that promote already-present indirect dependencies
 ```
 collect ──writes──> ops.db <──reads (ro)── serve <──MCP── agent (Muse)
    │                  ▲                      │
-   └─ alerts ─> state/alerts/                └─ writes ─> proposals/*.json, state/runs, state/flags, kb/
+   └─ alerts ─> state/alerts/                └─ writes ─> proposals/*.json, state/{runs,flags,diary}, kb/
                       │
 execute ──reads proposals/*.json, checks guardrails, lnd UpdateChannelPolicy,
           writes ledger (ops.db), moves to proposals/done/, approvals/pending/
@@ -190,6 +190,7 @@ sudo -u lncollect touch /opt/lnops/control/MAINTENANCE           # planned downt
 | Approval | Rebalance / Loop / open / close go to `approvals/pending`; static limits are checked before queueing and again at approval time with fresh data. |
 | Experiments | `experiment_start` (weekly, one variable, healthy non-top-20 % channel, ≤ 2 running) is applied automatically and recorded with the baseline policy; the collector flags the stop condition when the channel falls to danger/critical and marks experiments `ended` after their end date; `experiment_stop` reverts to the baseline (exempt from step limits, not from absolute bounds) and records the conclusion. Start/stop are notified. |
 | A/B (§7.3) | `execute ab-assign` pairs channels by capacity and 30 d volume (excluding danger/critical, experiments and top-20 %) and splits each pair A/B. `execute ab-sync` sets LNDg `auto_fees` on for A and off for everything else (`LNDG_URL`, `LNDG_USER`, `LNDG_PASSWORD_FILE`). Group A gets no candidates and the executor rejects any change to it. Compare with view `v_ab_compare`. Enable `AF-Enabled` in LNDg once. |
+| Owner's diary | `ops_end_run` takes `diary_ja` (Japanese text by the agent); the server adds a facts section from ops.db and renders `state/diary/<date>.md` and `index.md`. One entry per run_id. No `ops_*` tool and no briefing reads it back. `/diary` shows it on Telegram on request. |
 | Notifications | `notify watch` (as `lnexec`) sends new files from `state/alerts` (collector) and `state/flags` (agent and executor: approvals needed, executions, failures, HALT). Telegram commands are opt-in and accepted only from the configured chat. `lnops-alert.path` starts the agent's alert job when an alert file appears. |
 
 ### Credentials for the executor

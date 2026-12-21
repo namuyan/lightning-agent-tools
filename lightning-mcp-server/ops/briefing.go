@@ -97,6 +97,12 @@ func PeerFileName(pubkey string) string {
 	return "peers/" + pubkey + ".md"
 }
 
+// WeeklyReportPath returns the kb path of a week's report (UTC week).
+func WeeklyReportPath(t time.Time) string {
+	year, week := t.UTC().ISOWeek()
+	return fmt.Sprintf("reports/weekly/%d-W%02d.md", year, week)
+}
+
 // BuildBriefing assembles the briefing for one run.
 func BuildBriefing(in BriefingInput) (*Briefing, error) {
 	now := in.Now.UTC()
@@ -285,8 +291,7 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 			Note: "read briefing.predictions: copy scorecard_30d overall and every note into the weekly report, and for each missed prediction in recent_graded write one sentence on what you misjudged"})
 		add(TodoItem{Kind: "playbook_review", Path: "playbook.md",
 			Note: "update rules only from concluded experiments; never raise to high from one experiment"})
-		year, week := now.ISOWeek()
-		add(TodoItem{Kind: "weekly_report", Path: fmt.Sprintf("reports/weekly/%d-W%02d.md", year, week)})
+		add(TodoItem{Kind: "weekly_report", Path: WeeklyReportPath(now)})
 		for v := range QueryableViews {
 			b.Views = append(b.Views, v)
 		}
