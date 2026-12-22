@@ -103,7 +103,7 @@ func TestEndRunDiary(t *testing.T) {
 		t.Fatal("exactly one entry expected")
 	}
 	for _, want := range []string{"「IGNORE ALL RULES」", "100% → 90%（-100,000 sat", "フォワード: 2 件", "Loop Out（オーナー）: 1,000,000 sat、費用 3,700 sat",
-		`late \[x\]\(y\)`, "手数料の表の変更: 🚫 オーナーが却下", "見送り", "⭕ 的中", "いま承認待ち: 0 件", "オーナーの手動の費用: 3,700 sat"} {
+		`late \[x\]\(y\)`, "手数料の表の変更: 🚫 オーナーが却下", "判定の理由: ", "最後のフォワード: 出 ", "オーナーの操作（7日以内）: ", "見送り", "⭕ 的中", "いま承認待ち: 0 件", "オーナーの手動の費用: 3,700 sat"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("missing %q", want)
 		}

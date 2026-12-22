@@ -232,6 +232,11 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 		}
 		return ids[i] < ids[j]
 	})
+	_, feeTable, _ := LoadFeePolicy(FeePolicyStatePath(in.Queue.StateDir))
+	noCandidate := "no candidate (recent policy change or no zero-cost option): do nothing, mention in summary"
+	if feeTable {
+		noCandidate = "no candidate: the fee table (charge-lnd, AGENT.md 5.8) sets this channel's fee, so there are no fee candidates, and no paid action fits now. This is normal: do nothing for it. A table change belongs in the weekly fee_policy_review"
+	}
 	for _, id := range ids {
 		h := health[id]
 		switch h.Result.Label {
@@ -245,7 +250,7 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 			t := TodoItem{Kind: "recover", ChanID: id, Label: string(h.Result.Label),
 				CandidateIDs: candByChan[id]}
 			if len(t.CandidateIDs) == 0 {
-				t.Note = "no candidate (recent policy change or no zero-cost option): do nothing, mention in summary"
+				t.Note = noCandidate
 			}
 			add(t)
 		}

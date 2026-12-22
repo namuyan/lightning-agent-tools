@@ -89,3 +89,16 @@ func TestMDEscape(t *testing.T) {
 		t.Fatal("fmtSat")
 	}
 }
+
+func TestReasonJA(t *testing.T) {
+	for in, want := range map[string]string{
+		"watch: one-way flow: outbound forwards only (inbound forwards: none on record)": "片方向：出ていくフォワードだけ（入ってくるフォワードは記録なし）",
+		"danger: local ratio 0.90 outside 10-90% for 12 days":                            "自分側の割合 0.90 が 10〜90% の外に 12 日",
+		"watch: peer uptime 88.5% (7d)":                                                  "相手の稼働率 88.5%（7日）",
+		"watch: something [new]":                                                         `something \[new\]`,
+	} {
+		if got := ReasonJA(in); got != want {
+			t.Errorf("%q → %q, want %q", in, got, want)
+		}
+	}
+}

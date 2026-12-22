@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -211,9 +212,18 @@ func (in DiaryFactsInput) channels() (DiarySection, map[string]string) {
 			}
 			return fmt.Sprintf("%.0f%%", float64(v)*100/float64(c.CapacitySat))
 		}
-		head := fmt.Sprintf("- **%s** %s", name, healthJA(health[c.ChanID].Result.Label))
+		h, scored := health[c.ChanID]
+		head := fmt.Sprintf("- **%s** %s", name, healthJA(h.Result.Label))
 		if !c.Active {
 			head += "・⚠ 非アクティブ"
+		}
+		s.Lines = append(s.Lines, head)
+		if scored && h.Result.Label != HealthHealthy {
+			var rs []string
+			for _, r := range h.Result.Reasons {
+				rs = append(rs, ReasonJA(r))
+			}
+			s.Lines = append(s.Lines, "  - 判定の理由: "+strings.Join(rs, "／"))
 		}
 		bal := fmt.Sprintf("  - 自分側: %s sat（%s）", fmtSat(c.LocalSat), pct(c.LocalSat))
 		// Forwards are polled together with the balances: counting from
@@ -234,7 +244,13 @@ func (in DiaryFactsInput) channels() (DiarySection, map[string]string) {
 		} else if n > 0 {
 			flow = fmt.Sprintf("  - フォワード: %d 件（出 %s・入 %s sat、収入 %s sat）", n, fmtSat(out), fmtSat(inn), fmtSat(fee))
 		}
-		s.Lines = append(s.Lines, head, bal, flow)
+		s.Lines = append(s.Lines, bal, flow)
+		if scored {
+			s.Lines = append(s.Lines, fmt.Sprintf("  - 最後のフォワード: 出 %s・入 %s", daysAgoJA(h.Metrics.DaysSinceFwdOut), daysAgoJA(h.Metrics.DaysSinceFwdIn)))
+		}
+		for _, l := range in.Store.ownerActions(c.ChanID, in.Now.Add(-7*24*time.Hour).Unix(), now) {
+			s.Lines = append(s.Lines, "  - オーナーの操作（7日以内）: "+in.stamp(l.TS)+" "+liquidityJA(l.Kind)+" "+fmtSat(l.AmountSat)+" sat")
+		}
 		if fee, ok := in.Store.localFeeAt(c.ChanID, now); ok {
 			l := fmt.Sprintf("  - 手数料: %s ppm", fmtSat(fee))
 			if was, ok := in.Store.localFeeAt(c.ChanID, since); ok && was != fee {
@@ -289,8 +305,7 @@ func (in DiaryFactsInput) liquiditySection(names map[string]string) DiarySection
 		if origin == OriginOwner {
 			who = "オーナー"
 		}
-		label := map[string]string{"rebalance": "循環リバランス", "loop_out": "Loop Out", "loop_in": "Loop In",
-			"open": "開設", "close": "クローズ"}[kind]
+		label := liquidityJA(kind)
 		approx := ""
 		if est == 1 {
 			approx = "見込み "
@@ -574,4 +589,75 @@ func (in DiaryFactsInput) linkSection() DiarySection {
 	}
 	s.Lines = capLines(s.Lines)
 	return s
+}
+
+func liquidityJA(kind string) string {
+	if l, ok := map[string]string{"rebalance": "循環リバランス", "loop_out": "Loop Out", "loop_in": "Loop In",
+		"open": "開設", "close": "クローズ"}[kind]; ok {
+		return l
+	}
+	return MDEscape(kind)
+}
+
+// ownerActions returns the owner's liquidity actions on a channel.
+func (s *Store) ownerActions(chanID string, from, to int64) []LiquidityCost {
+	rows, err := s.DB.Query(`SELECT ts, kind, amount_sat FROM liquidity_costs
+		WHERE origin=? AND chan_id=? AND ts>? AND ts<=? ORDER BY ts`, OriginOwner, chanID, from, to)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []LiquidityCost
+	for rows.Next() {
+		var l LiquidityCost
+		if rows.Scan(&l.TS, &l.Kind, &l.AmountSat) == nil {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func daysAgoJA(d int) string {
+	switch {
+	case d < 0:
+		return "記録なし"
+	case d == 0:
+		return "今日"
+	}
+	return fmt.Sprintf("%d日前", d)
+}
+
+var reasonsJA = []struct {
+	re *regexp.Regexp
+	ja string
+}{
+	{regexp.MustCompile(`^no forward in either direction for (\d+) days$`), "どちら向きにも $1 日フォワードがない"},
+	{regexp.MustCompile(`^no forward on record \(channel age (\d+) days\)$`), "フォワードの記録がない（開設から $1 日）"},
+	{regexp.MustCompile(`^one-way flow: outbound forwards only \(inbound forwards: none on record\)$`), "片方向：出ていくフォワードだけ（入ってくるフォワードは記録なし）"},
+	{regexp.MustCompile(`^one-way flow: outbound forwards only \(inbound forwards: none for (\d+) days\)$`), "片方向：出ていくフォワードだけ（入ってくるのは $1 日なし）"},
+	{regexp.MustCompile(`^one-way flow: inbound forwards only \(outbound forwards: none on record\)$`), "片方向：入ってくるフォワードだけ（出ていくフォワードは記録なし）"},
+	{regexp.MustCompile(`^one-way flow: inbound forwards only \(outbound forwards: none for (\d+) days\)$`), "片方向：入ってくるフォワードだけ（出ていくのは $1 日なし）"},
+	{regexp.MustCompile(`^local ratio ([\d.]+) outside 10-90% for (\d+) days$`), "自分側の割合 $1 が 10〜90% の外に $2 日"},
+	{regexp.MustCompile(`^local ratio ([\d.]+) outside 20-80% for (\d+) days$`), "自分側の割合 $1 が 20〜80% の外に $2 日"},
+	{regexp.MustCompile(`^peer uptime ([\d.]+)% \(7d\)$`), "相手の稼働率 $1%（7日）"},
+	{regexp.MustCompile(`^(\d+) stuck pending HTLC\(s\)$`), "止まった HTLC が $1 件"},
+	{regexp.MustCompile(`^pending HTLC expires in (\d+) blocks$`), "HTLC の期限まで $1 ブロック"},
+	{regexp.MustCompile(`^peer disabled its policy while online$`), "相手がオンラインのままポリシーを無効にしている"},
+	{regexp.MustCompile(`^our policy is disabled while peer is online$`), "相手はオンラインなのに、こちらのポリシーが無効"},
+	{regexp.MustCompile(`^channel inactive for ([\d.]+) h$`), "チャネルが $1 時間非アクティブ"},
+}
+
+// ReasonJA translates a health reason ("watch: ...") for the owner. Unknown
+// reasons are kept in English.
+func ReasonJA(r string) string {
+	_, text, ok := strings.Cut(r, ": ")
+	if !ok {
+		text = r
+	}
+	for _, t := range reasonsJA {
+		if t.re.MatchString(text) {
+			return t.re.ReplaceAllString(text, t.ja)
+		}
+	}
+	return MDEscape(text)
 }
