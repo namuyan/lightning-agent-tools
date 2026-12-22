@@ -43,6 +43,10 @@ func (c *Collector) streamOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A failure downstream of our peer (ForwardFailEvent) carries no
+	// amount; the ForwardEvent of the same HTLC did, so keep it until the
+	// HTLC settles or fails.
+	inflight := newInflight()
 	for {
 		ev, err := stream.Recv()
 		if err == io.EOF {
@@ -59,7 +63,16 @@ func (c *Collector) streamOnce(ctx context.Context) error {
 			ChanIn:  strconv.FormatUint(ev.IncomingChannelId, 10),
 			ChanOut: strconv.FormatUint(ev.OutgoingChannelId, 10),
 		}
+		key := htlcKey{ev.IncomingChannelId, ev.IncomingHtlcId}
 		switch e := ev.Event.(type) {
+		case *routerrpc.HtlcEvent_ForwardEvent:
+			if e.ForwardEvent != nil && e.ForwardEvent.Info != nil {
+				inflight.add(key, int64(e.ForwardEvent.Info.OutgoingAmtMsat/1000), time.Now())
+			}
+			continue
+		case *routerrpc.HtlcEvent_SettleEvent:
+			inflight.take(key)
+			continue
 		case *routerrpc.HtlcEvent_LinkFailEvent:
 			lf := e.LinkFailEvent
 			if lf == nil {
@@ -70,8 +83,10 @@ func (c *Collector) streamOnce(ctx context.Context) error {
 				f.AmountSat = int64(lf.Info.OutgoingAmtMsat / 1000)
 			}
 		case *routerrpc.HtlcEvent_ForwardFailEvent:
-			// Failed downstream of our peer; amount is not reported.
+			// Failed downstream of our peer; the amount comes from the
+			// forward event (0 if it was before this stream started).
 			f.Reason = "DOWNSTREAM_FAIL"
+			f.AmountSat = inflight.take(key)
 		default:
 			continue
 		}
@@ -82,6 +97,51 @@ func (c *Collector) streamOnce(ctx context.Context) error {
 			c.logf("store failed htlc: %v", err)
 		}
 	}
+}
+
+type htlcKey struct{ chanID, htlcID uint64 }
+
+// inflight remembers the outgoing amount of forwarded HTLCs that have not
+// resolved yet. It is bounded: old entries (an HTLC can stay pending for
+// days) are dropped rather than kept forever.
+type inflight struct {
+	m map[htlcKey]inflightHTLC
+}
+
+type inflightHTLC struct {
+	sat int64
+	at  time.Time
+}
+
+const (
+	inflightMax    = 20000
+	inflightMaxAge = 24 * time.Hour
+)
+
+func newInflight() *inflight { return &inflight{m: map[htlcKey]inflightHTLC{}} }
+
+func (f *inflight) add(k htlcKey, sat int64, now time.Time) {
+	if len(f.m) >= inflightMax {
+		for key, v := range f.m {
+			if now.Sub(v.at) > inflightMaxAge {
+				delete(f.m, key)
+			}
+		}
+		if len(f.m) >= inflightMax {
+			return
+		}
+	}
+	f.m[k] = inflightHTLC{sat, now}
+}
+
+// take returns and forgets the amount of an HTLC (0 if unknown).
+func (f *inflight) take(k htlcKey) int64 {
+	v, ok := f.m[k]
+	if !ok {
+		return 0
+	}
+	delete(f.m, k)
+	return v.sat
 }
 
 // RebalanceCosts reconciles circular rebalances (successful payments to

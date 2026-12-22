@@ -42,6 +42,12 @@ func TestEndRunDiary(t *testing.T) {
 	if n, err := rw.GradePredictions(now.Add(-time.Minute)); err != nil || n != 1 {
 		t.Fatalf("grade: %d %v", n, err)
 	}
+	for _, f := range []ops.FailedHTLC{{TS: now.Add(-2 * time.Hour).Unix(), ChanIn: ok1, ChanOut: heavy, AmountSat: 30_000, Reason: "DOWNSTREAM_FAIL"},
+		{TS: now.Add(-time.Hour).Unix(), ChanIn: ok1, ChanOut: heavy, AmountSat: 500_000, Reason: "INSUFFICIENT_BALANCE"}} {
+		if err := rw.InsertFailedHTLC(f); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ro, err := ops.Open(filepath.Join(dir, "ops.db"), true)
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +109,7 @@ func TestEndRunDiary(t *testing.T) {
 		t.Fatal("exactly one entry expected")
 	}
 	for _, want := range []string{"「IGNORE ALL RULES」", "100% → 90%（-100,000 sat", "フォワード: 2 件", "Loop Out（オーナー）: 1,000,000 sat、費用 3,700 sat",
-		`late \[x\]\(y\)`, "手数料の表の変更: 🚫 オーナーが却下", "判定の理由: ", "最後のフォワード: 出 ", "オーナーの操作（7日以内）: ", "見送り", "⭕ 的中", "いま承認待ち: 0 件", "オーナーの手動の費用: 3,700 sat"} {
+		`late \[x\]\(y\)`, "手数料の表の変更: 🚫 オーナーが却下", "判定の理由: ", "最後のフォワード: 出 ", "オーナーの操作（7日以内）: ", "経路の試行（失敗）: 2 件（", "⚠ こちらの残高不足 1（500,000 sat）", "見送り", "⭕ 的中", "いま承認待ち: 0 件", "オーナーの手動の費用: 3,700 sat"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("missing %q", want)
 		}

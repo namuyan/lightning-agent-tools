@@ -245,6 +245,9 @@ func (in DiaryFactsInput) channels() (DiarySection, map[string]string) {
 			flow = fmt.Sprintf("  - フォワード: %d 件（出 %s・入 %s sat、収入 %s sat）", n, fmtSat(out), fmtSat(inn), fmtSat(fee))
 		}
 		s.Lines = append(s.Lines, bal, flow)
+		if l := in.Store.failedOutJA(c.ChanID, since, now); l != "" {
+			s.Lines = append(s.Lines, "  - 経路の試行（失敗）: "+l)
+		}
 		if scored {
 			s.Lines = append(s.Lines, fmt.Sprintf("  - 最後のフォワード: 出 %s・入 %s", daysAgoJA(h.Metrics.DaysSinceFwdOut), daysAgoJA(h.Metrics.DaysSinceFwdIn)))
 		}
@@ -660,4 +663,41 @@ func ReasonJA(r string) string {
 		}
 	}
 	return MDEscape(text)
+}
+
+// failedOutJA summarises failed forwards that tried to leave through a
+// channel: a sign that the network routes through it, even without a
+// success ("" if none).
+func (s *Store) failedOutJA(chanID string, from, to int64) string {
+	rows, err := s.DB.Query(`SELECT reason, COUNT(*), COALESCE(SUM(amount_sat),0) FROM failed_htlcs
+		WHERE chan_out=? AND ts>? AND ts<=? GROUP BY reason ORDER BY COUNT(*) DESC`, chanID, from, to)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	var parts []string
+	total := 0
+	for rows.Next() {
+		var reason string
+		var n int
+		var sat int64
+		if rows.Scan(&reason, &n, &sat) != nil {
+			continue
+		}
+		total += n
+		label := map[string]string{"DOWNSTREAM_FAIL": "相手の先で失敗", "INSUFFICIENT_BALANCE": "⚠ こちらの残高不足",
+			"FEE_INSUFFICIENT": "手数料が古い", "NO_DETAIL": "理由なし"}[reason]
+		if label == "" {
+			label = MDEscape(reason)
+		}
+		p := fmt.Sprintf("%s %d", label, n)
+		if sat > 0 {
+			p += "（" + fmtSat(sat) + " sat）"
+		}
+		parts = append(parts, p)
+	}
+	if total == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d 件（%s）", total, strings.Join(parts, "、"))
 }
