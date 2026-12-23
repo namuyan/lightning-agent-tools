@@ -1,6 +1,6 @@
 [Unit]
 Description=lnops lnd watchdog (restart lnd if it stays unsynced)
-After=lnd.service
+After=lnd.service lnops-maintenance.service
 
 [Service]
 Type=oneshot

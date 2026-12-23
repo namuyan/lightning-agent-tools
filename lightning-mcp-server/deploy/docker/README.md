@@ -43,7 +43,7 @@ docker compose down             # 全部停止
 
 `mcp-remote` は `remote` プロファイルなので、`docker compose up -d` では起動も更新もされない。`docker compose --profile remote up -d mcp-remote` を別に実行する。
 
-LND を止める保守のときは、先に `touch /opt/lnops/control/MAINTENANCE` を置く（終わったら消す）。
+LND だけを止める保守のときは、先に `lnopsctl maintenance on`（終わったら `off`）。ホストの再起動では自動で置かれ、同期後に自動で外れる（[deploy/node](../node/README.md)「計画停止」）。
 
 ## 更新（git pull のあと）
 

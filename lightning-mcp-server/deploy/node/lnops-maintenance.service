@@ -1,0 +1,16 @@
+[Unit]
+Description=lnops maintenance marker at shutdown (removed by the watchdog once lnd is synced)
+# Stop order is the reverse of start order: this unit stops BEFORE lnd, so the
+# marker is in place before lnd goes down. The watchdog and creds-check are
+# ordered after this unit, so they are already stopped when it is written.
+After=bitcoind.service lnd.service loopd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=@BIN@/lnd-watchdog.sh shutdown
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

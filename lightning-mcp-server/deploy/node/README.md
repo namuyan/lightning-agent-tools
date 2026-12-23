@@ -35,7 +35,7 @@ lnd が `synced_to_chain: false` のまま戻らない、または応答しな�
 | ウォレットがロックされている | 通知のみ（手で `lncli unlock`） |
 | bitcoind が同期していない（IBD 中、headers > blocks） | 通知のみ（lnd を再起動しても直らない） |
 | ユニットが停止・失敗している | 通知のみ（停止は人の判断、クラッシュは systemd の `Restart=` に任せる） |
-| `/opt/lnops/control/MAINTENANCE` がある | 何もしない（計画停止） |
+| `/opt/lnops/control/MAINTENANCE` がある | 何もしない（計画停止）。再起動のときに自動で置かれたものは、同期を確認して外す |
 
 ### 安全装置
 
@@ -61,7 +61,17 @@ journalctl --user -u lnops-lnd-watchdog.service -f
 
 ### 計画停止
 
-保守で lnd を止めるときは、先に `touch /opt/lnops/control/MAINTENANCE`、終わったら削除する。collect の稼働率の計算からも除外される。
+**ホストの再起動・シャットダウンでは自動**（`lnops-maintenance.service`、`./install.sh --enable` で有効になる）。`sudo reboot` するだけでよい。
+
+1. 停止するとき、lnd より先に `MAINTENANCE` を置く（中身は `auto-shutdown <時刻>`）
+2. 起動後、見張り役（起動5分後から2分ごと）が `synced_to_chain: true` を確認したら外し、Telegram に知らせる
+3. 見張り役が確認を始めてから `AUTO_MAINT_MINUTES`（既定 30分）たっても同期しなければ、外して警告する。通常の監視に戻るので、印が残って監視が止まったままにはならない
+
+- 手で置いた印（`lnopsctl maintenance on` や `touch`）には触らない。再起動しても残るので、手で外す
+- 停電や強制的な電源断では置かれない（計画外の停止として扱う）
+- ホストを動かしたまま lnd だけを止める保守では、`lnopsctl maintenance on`、終わったら `lnopsctl maintenance off`
+
+印がある間は collect の稼働率の計算からも除外される。
 
 
 ## 認証情報の自動同期と tls.cert の自動更新（creds-sync.sh）

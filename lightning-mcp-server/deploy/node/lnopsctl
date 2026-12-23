@@ -186,7 +186,7 @@ status() {
   else
     printf '  %slncli getinfo failed%s (lnd down or wallet locked?)\n' "$R" "$N"
   fi
-  [ -e "$MAINTENANCE_FILE" ] && printf '  %sMAINTENANCE is on%s (%s)\n' "$Y" "$N" "$MAINTENANCE_FILE"
+  [ -e "$MAINTENANCE_FILE" ] && printf '  %sMAINTENANCE is on%s (%s: %s)\n' "$Y" "$N" "$MAINTENANCE_FILE" "$(head -n1 "$MAINTENANCE_FILE" 2>/dev/null)"
   [ -e "$HALT_FILE" ] && printf '  %sHALT is on%s (%s): automatic execution stopped\n' "$Y" "$N" "$HALT_FILE"
   return 0
 }
@@ -222,9 +222,9 @@ restart() {
 
 maintenance() {
   case "${1:-}" in
-    on) touch "$MAINTENANCE_FILE" && echo "MAINTENANCE on: watchdog idle, downtime counted as planned. Remember: lnopsctl maintenance off" ;;
+    on) printf 'by hand %s\n' "$(date '+%F %T')" > "$MAINTENANCE_FILE" && echo "MAINTENANCE on: watchdog idle, downtime counted as planned. Remember: lnopsctl maintenance off" ;;
     off) rm -f "$MAINTENANCE_FILE" && echo "MAINTENANCE off" ;;
-    *) [ -e "$MAINTENANCE_FILE" ] && echo on || echo off ;;
+    *) [ -e "$MAINTENANCE_FILE" ] && echo "on ($(head -n1 "$MAINTENANCE_FILE" 2>/dev/null))" || echo off ;;
   esac
 }
 

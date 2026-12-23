@@ -3,7 +3,8 @@
 # runs lnd (the one for which `systemctl --user status lnd` works):
 #
 #   ./install.sh                install files and units, do not enable
-#   ./install.sh --enable       also enable the lnd watchdog timer
+#   ./install.sh --enable       also enable the lnd watchdog timer and the automatic
+#                               MAINTENANCE marker at shutdown
 #   ./install.sh --enable-creds also enable the credential sync / renewal and
 #                               the Loop DB backup
 #
@@ -42,7 +43,7 @@ env_once creds.env
 env_once loop-backup.env
 
 mkdir -p "$units"
-for u in lnops-lnd-watchdog.service lnops-lnd-watchdog.timer \
+for u in lnops-lnd-watchdog.service lnops-lnd-watchdog.timer lnops-maintenance.service \
          lnops-creds.path lnops-creds.service lnops-creds-check.service lnops-creds-check.timer \
          lnops-loop-backup.service lnops-loop-backup.timer; do
   sed "s#@BIN@#$bin#g; s#@LND_DIR@#$LND_DIR#g; s#@LOOP_DIR@#$LOOP_DIR#g; s#@NET@#$LND_NETWORK#g" \
@@ -58,7 +59,7 @@ fi
 case "${1:-}" in
   --enable)
     "$bin/lnd-watchdog.sh" status
-    systemctl --user enable --now lnops-lnd-watchdog.timer
+    systemctl --user enable --now lnops-lnd-watchdog.timer lnops-maintenance.service
     echo "enabled. logs: journalctl --user -u lnops-lnd-watchdog.service -f" ;;
   --enable-creds)
     "$bin/creds-sync.sh" status

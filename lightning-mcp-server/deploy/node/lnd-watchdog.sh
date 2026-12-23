@@ -5,6 +5,9 @@
 #   lnd-watchdog.sh run      one check (run by lnops-lnd-watchdog.timer)
 #   lnd-watchdog.sh status   print the current state and exit
 #   lnd-watchdog.sh test     send a Telegram test message
+#   lnd-watchdog.sh shutdown put the automatic MAINTENANCE marker in place
+#                            (run by lnops-maintenance.service when the host
+#                            goes down; "run" removes it once lnd is synced)
 #
 # Config: /opt/lnops/node/watchdog.env (see watchdog.env.example).
 # Uses only the readonly macaroon. Restarts lnd as a systemd --user unit.
@@ -30,6 +33,7 @@ MAX_RESTARTS_PER_DAY=${MAX_RESTARTS_PER_DAY:-3}
 REMIND_MINUTES=${REMIND_MINUTES:-60}           # repeat a "needs a human" message at most this often
 DRY_RUN=${DRY_RUN:-0}                          # 1 = never restart, only report
 MAINTENANCE_FILE=${MAINTENANCE_FILE:-/opt/lnops/control/MAINTENANCE}
+AUTO_MAINT_MINUTES=${AUTO_MAINT_MINUTES:-30}   # after a reboot, wait this long for lnd before giving up the marker
 STATE_DIR=${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/lnops-watchdog}
 NOTIFY_YAML=${NOTIFY_YAML:-/opt/lnops/notify/notify.yaml}
 WATCHDOG_TELEGRAM=${WATCHDOG_TELEGRAM:-1}
@@ -134,6 +138,44 @@ restart_lnd() {
   fi
 }
 
+# ---------------------------------------------------------------- maintenance
+# The first line of the marker says who put it there. Only "auto-shutdown"
+# markers are ever removed here; one set by a human stays until he removes it.
+AUTO_MARK="auto-shutdown"
+marker_is_auto() { case "$(head -n1 "$MAINTENANCE_FILE" 2>/dev/null)" in "$AUTO_MARK"*) return 0 ;; esac; return 1; }
+
+shutdown_marker() {
+  if [ -e "$MAINTENANCE_FILE" ]; then
+    case "$(head -n1 "$MAINTENANCE_FILE" 2>/dev/null)" in
+      "$AUTO_MARK"*|"creds-sync renew"*) ;;   # ours, or a renewal cut off by this shutdown: take over
+      *) log "MAINTENANCE was set by hand, leaving it alone"; return 0 ;;
+    esac
+  fi
+  st_del auto_maint_seen
+  printf '%s %s\n' "$AUTO_MARK" "$(date '+%F %T')" > "$MAINTENANCE_FILE"
+  log "MAINTENANCE on (automatic, host or user services are stopping)"
+}
+
+# auto_maintenance: returns 0 while the automatic marker must stay, 1 when it
+# was removed and the normal check should go on.
+auto_maintenance() {
+  seen=$(st_get auto_maint_seen)
+  [ -n "$seen" ] || { seen=$now; st_set auto_maint_seen "$now"; }
+  mins=$(( (now - seen) / 60 ))
+  if out=$(lnc getinfo 2>/dev/null) && [ "$(printf '%s\n' "$out" | json_val synced_to_chain)" = true ]; then
+    rm -f "$MAINTENANCE_FILE"; st_del auto_maint_seen
+    say "back after a restart: lnd is synced (height $(printf '%s\n' "$out" | json_val block_height), active channels $(printf '%s\n' "$out" | json_val num_active_channels), peers $(printf '%s\n' "$out" | json_val num_peers)). MAINTENANCE off automatically."
+    return 1
+  fi
+  if [ "$mins" -ge "$AUTO_MAINT_MINUTES" ]; then
+    rm -f "$MAINTENANCE_FILE"; st_del auto_maint_seen
+    say "lnd is still NOT ready $mins min after a restart (unit: $(unit_state)). MAINTENANCE off automatically, normal monitoring is on again. Please check: lnopsctl"
+    return 1
+  fi
+  log "automatic maintenance: waiting for lnd to be synced ($mins of $AUTO_MAINT_MINUTES min)"
+  return 0
+}
+
 # ---------------------------------------------------------------- main
 status() {
   echo "state dir: $STATE_DIR"
@@ -145,7 +187,9 @@ status() {
 
 run() {
   if [ -e "$MAINTENANCE_FILE" ]; then
-    log "maintenance file present, skipping"; st_del unsynced_since; st_del noresp_since; return 0
+    st_del unsynced_since; st_del noresp_since
+    if ! marker_is_auto; then log "maintenance file present, skipping"; return 0; fi
+    if auto_maintenance; then return 0; fi
   fi
   us=$(unit_state)
   case "$us" in
@@ -218,6 +262,7 @@ run() {
 case "${1:-run}" in
   run) run ;;
   status) status ;;
+  shutdown) shutdown_marker ;;
   test) say "test message from lnd-watchdog"; ;;
-  *) echo "usage: $0 run|status|test" >&2; exit 2 ;;
+  *) echo "usage: $0 run|status|test|shutdown" >&2; exit 2 ;;
 esac

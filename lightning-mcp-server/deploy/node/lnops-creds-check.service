@@ -1,6 +1,6 @@
 [Unit]
 Description=lnops credential check (live test, expiry, automatic renewal, OK message)
-After=lnd.service loopd.service
+After=lnd.service loopd.service lnops-maintenance.service
 
 [Service]
 Type=oneshot
