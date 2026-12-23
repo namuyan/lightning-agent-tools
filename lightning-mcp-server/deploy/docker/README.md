@@ -56,6 +56,7 @@ docker compose --profile remote up -d mcp-remote     # 使っている場合。�
 cp ../agent/AGENT.md /opt/lnops/agent/AGENT.md       # setup-host.sh は既存の AGENT.md を上書きしない
 ```
 
+- `rebalance.macaroon` がまだないとき（循環リバランスを入れた版への最初の更新）：`docker compose up -d` の**前に** `./setup-host.sh`（既存の設定・認証情報はそのまま）。`deploy/node/` を入れているなら `../node/install.sh` も
 - `executor.perms` が変わったとき：`/opt/lnops/secrets/executor/executor.macaroon` を消して `./setup-host.sh`。`deploy/node/` を入れているなら `../node/install.sh` も（自動の作り直しに使う写しを更新する）
 - スキーマの変更は起動時に自動で入る
 - `git pull` が以前の未追跡ファイルで止まったら、`deploy/docker/` の中の `.env` 以外の該当ファイルを消してから
@@ -110,6 +111,16 @@ docker compose logs --since 1h feepolicy
 - HALT・MAINTENANCE・LND の同期停止のときは見送る。dry-run 中は `charge-lnd --dry-run`
 - 変更したチャネルは ledger（`fpr-…`）と Telegram に出る。dry-run の報告は内容が変わったときだけ
 
+## 循環リバランス
+
+仕様は Project の `impl/IMPL_18_REBALANCE.md`。余っているチャネルから出て、足りないチャネルへ戻る支払いを自分宛てに行う。経路探し・分割・再試行は LND が行い、lnops は承認・上限・記録を受け持つ。外部のツールは使わない。
+
+- 支払いができる専用のマカロン `/opt/lnops/secrets/rebalance/rebalance.macaroon`（権限は `rebalance.perms`）を使う。`setup-host.sh` が作り、`execute` と `notify`（Telegram での承認）だけにマウントする。LND の仕組みでは「自分宛てだけ」に絞れないので、扱いに注意する
+- **止めたいとき**：このファイルを消す（ほかの機能は動き続け、リバランスだけ却下される）
+- 提案・Loop と同じ dry-run に従う。dry-run の間は承認しても支払わない
+- 1回の承認で最長5分（試行2分 ＋ 結果待ち3分）かかる。その間 Telegram のコマンドは待たされる（止めるときは `touch /opt/lnops/control/HALT`。すでに出た支払いは止まらない）
+- 5分で結果が出なければ、上限の額を予算から差し引いたまま「結果待ち」にし、`collect` が15分ごとに確かめて実費に置き換える（`rebalance_result` の通知）
+
 ## dry-run から本番へ
 
 二重に止めてある。両方を外したときだけ実際に LND が変更される。
@@ -154,7 +165,6 @@ EOF
 ## 未対応
 
 - アラートが出たら alert ジョブを起動する仕組み（クラウドのエージェントはこちらから起動できないので、アラートは Telegram で人が受ける）
-- `rebalance_cmd` で使う外部リバランサー（rebalance-lnd など）はイメージに入っていない。Phase 2 でイメージに追加する
 
 ## 注意
 

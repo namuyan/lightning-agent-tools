@@ -32,6 +32,13 @@ type Limits struct {
 	RebalanceMinAmountSat   int64   `json:"rebalance_min_amount_sat" yaml:"rebalance_min_amount_sat"`
 	RebalanceMaxAmountSat   int64   `json:"rebalance_max_amount_sat" yaml:"rebalance_max_amount_sat"`
 	RebalanceDailyBudgetSat int64   `json:"rebalance_daily_budget_sat" yaml:"rebalance_daily_budget_sat"`
+	// A candidate's fee ceiling is its quote x RebalanceQuoteFactor (never
+	// above the factor above).
+	RebalanceQuoteFactor float64 `json:"rebalance_quote_factor" yaml:"rebalance_quote_factor"`
+	// Guide limits, shown as a colour on approval (IMPL 18): cost rate (%)
+	// and days of stock after the refill. 0 disables.
+	RebalanceCostGuidePct   int `json:"rebalance_cost_guide_pct" yaml:"rebalance_cost_guide_pct"`
+	RebalanceStockGuideDays int `json:"rebalance_stock_guide_days" yaml:"rebalance_stock_guide_days"`
 
 	// Loop.
 	LoopMaxCostPPM       int64 `json:"loop_max_cost_ppm" yaml:"loop_max_cost_ppm"`
@@ -76,6 +83,9 @@ func DefaultLimits() Limits {
 		RebalanceMinAmountSat:   50_000,
 		RebalanceMaxAmountSat:   1_000_000,
 		RebalanceDailyBudgetSat: 2_000,
+		RebalanceQuoteFactor:    2,
+		RebalanceCostGuidePct:   50,
+		RebalanceStockGuideDays: 30,
 
 		LoopMaxCostPPM:       5_000,
 		LoopMaxAmountSat:     2_000_000,

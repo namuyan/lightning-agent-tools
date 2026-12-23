@@ -25,7 +25,24 @@ type ChannelOps interface {
 
 // Rebalancer runs a circular rebalance.
 type Rebalancer interface {
-	Rebalance(ctx context.Context, fromChan, toChan string, amountSat, maxFeePPM int64) (string, error)
+	// Quote prices the cheapest known route without sending anything.
+	Quote(ctx context.Context, fromChan, toChan string, amountSat int64) (ppm int64, err error)
+	// Rebalance pays. reserve is called with the payment hash right before
+	// the payment is sent; if it fails, nothing is sent. The error is
+	// ErrRebalanceFailed, ErrRebalanceInFlight or a fault before paying.
+	Rebalance(ctx context.Context, fromChan, toChan string, amountSat, maxFeePPM int64,
+		reserve func(hash string) error) (RebalanceResult, error)
+}
+
+// RebalanceResult is a payment's hash and, when it succeeded, its parts.
+type RebalanceResult struct {
+	Hash  string
+	Parts []ops.RebalancePart
+}
+
+// RebalanceNode reads the live state of a channel for the rebalance limits.
+type RebalanceNode interface {
+	RebalanceSide(ctx context.Context, chanID string) (RebalanceSide, error)
 }
 
 // LoopOps runs Loop swaps (see loop.go).
@@ -225,8 +242,8 @@ func (e *Executor) context(ctx context.Context, p ops.Proposal) (EvalContext, er
 		}
 	}
 	if p.Type == ops.ActionRebalance {
-		if ec.Target, err = e.Node.CurrentPolicy(ctx, strAct(p, "to_chan")); err != nil {
-			return ec, fmt.Errorf("read policy of to_chan: %w", err)
+		if err := e.rebalanceContext(ctx, p, &ec); err != nil {
+			return ec, err
 		}
 	}
 	if p.Type == ops.ActionExperimentStart || p.Type == ops.ActionExperimentStop {
@@ -343,20 +360,9 @@ func (e *Executor) apply(ctx context.Context, p ops.Proposal, ec EvalContext, ex
 
 	case ops.ActionRebalance:
 		if e.Rebalancer == nil {
-			return fail("no rebalancer configured", fmt.Errorf("set rebalance_cmd in guardrails.yaml"))
+			return fail("no rebalancer configured", fmt.Errorf("rebalance.macaroon is missing: run deploy/docker/setup-host.sh, then docker compose up -d"))
 		}
-		amt, _, _ := num(p.Action, "amount_sat")
-		ppm, _, _ := num(p.Action, "max_fee_ppm")
-		// Mark the start first: the collector may see the payment before
-		// the ledger row below exists, and must not count it as the owner's.
-		e.Store.MarkAgentRebalance(strAct(p, "to_chan"), e.now().Unix())
-		out, err := e.Rebalancer.Rebalance(ctx, strAct(p, "from_chan"), strAct(p, "to_chan"), amt, ppm)
-		if err != nil {
-			return fail("rebalance failed", fmt.Errorf("%v: %s", err, tail(out)))
-		}
-		// The actual fee is reconciled from lnd payments by the collector.
-		e.ledger(p, "executed", "rebalance command succeeded", tail(out), amt, 0)
-		e.notify("info", "Rebalance executed: "+p.ID, describe(p))
+		return e.applyRebalance(ctx, p, ec, fail)
 
 	case ops.ActionLoopOut, ops.ActionLoopIn:
 		if e.Loop == nil {
@@ -554,11 +560,15 @@ func (e *Executor) Approve(ctx context.Context, id string) (string, error) {
 	if d, _ := g.EvaluateRisk(p, ec); d.Verdict != VerdictAuto && d.Verdict != VerdictApproval {
 		return "", fmt.Errorf("approval refused by guardrails (state changed since queued): %s", d.Reason)
 	}
-	var n int
-	result := e.apply(ctx, p, ec, &n)
+	// Take the file out of pending first: a payment can run for minutes, and
+	// a second approval in the meantime must find nothing to approve.
 	dst := filepath.Join(e.ApprovalsDir, "done", id+".json")
 	_ = os.MkdirAll(filepath.Dir(dst), 0o750)
-	return result, os.Rename(src, dst)
+	if err := os.Rename(src, dst); err != nil {
+		return "", err
+	}
+	var n int
+	return e.apply(ctx, p, ec, &n), nil
 }
 
 // Reject records a human rejection with a reason the agent will see.

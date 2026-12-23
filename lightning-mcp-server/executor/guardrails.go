@@ -39,8 +39,9 @@ type Guardrails struct {
 	AutoActions     []string `yaml:"auto_actions" json:"auto_actions"`
 	ApprovalActions []string `yaml:"approval_actions" json:"approval_actions"`
 
-	// RebalanceCmd is the external rebalancer invocation (see
-	// CmdRebalancer). Empty disables rebalancing.
+	// RebalanceCmd was the external rebalancer. lnops now pays through lnd
+	// itself (LndRebalancer); the key is still accepted when empty so that
+	// existing files load.
 	RebalanceCmd []string `yaml:"rebalance_cmd" json:"rebalance_cmd"`
 
 	// HaltAfterErrors creates the HALT file after this many execution
@@ -157,6 +158,12 @@ func (g Guardrails) Validate() error {
 		return fmt.Errorf("max_htlc_min_pct/max_htlc_max_pct are inconsistent")
 	case l.RebalanceFeeFactor <= 0 || l.RebalanceFeeFactor > 1:
 		return fmt.Errorf("limits.rebalance_fee_factor must be in (0, 1] so rebalances never cost more than they earn")
+	case l.RebalanceQuoteFactor < 1:
+		return fmt.Errorf("limits.rebalance_quote_factor must be >= 1")
+	case l.RebalanceCostGuidePct < 0 || l.RebalanceStockGuideDays < 0:
+		return fmt.Errorf("limits.rebalance_cost_guide_pct/rebalance_stock_guide_days must be >= 0")
+	case len(g.RebalanceCmd) > 0:
+		return fmt.Errorf("rebalance_cmd is no longer supported: lnops rebalances through lnd itself; remove the key")
 	case l.ExperimentMinDays < 14:
 		return fmt.Errorf("limits.experiment_min_days must be >= 14 (PROJECT.md §7.2)")
 	}

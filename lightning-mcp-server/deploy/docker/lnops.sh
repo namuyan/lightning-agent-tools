@@ -4,7 +4,7 @@
 # Thin wrapper around lightning-mcp-server. lnd credentials come from the
 # environment (LND_GRPC_HOST, LND_TLS_CERT, LND_MACAROON), which the binary
 # reads itself. For execute and notify this adds the Loop flags when the
-# Loop files are mounted, --dry-run when LNOPS_FORCE_DRY_RUN=1 and
+# Loop files are mounted, --rebalance-macaroon when that file is, --dry-run when LNOPS_FORCE_DRY_RUN=1 and
 # --fee-policy-dry-run unless LNOPS_FEEPOLICY_FORCE_DRY_RUN=0, so that
 # `docker compose exec execute lnops execute approve <id>` needs no flags.
 set -eu
@@ -39,6 +39,15 @@ case "$mode" in
         fi
       done
       echo "lnops: warning: Loop flags not added; Loop commands (quotes, loop proposals) will fail" >&2
+    fi
+    # Circular rebalances need a macaroon that may pay. Missing: say so once
+    # per command; everything else works and rebalances are refused.
+    if [ -n "${LNOPS_REBALANCE_MACAROON:-}" ]; then
+      if [ -r "$LNOPS_REBALANCE_MACAROON" ]; then
+        extra="$extra --rebalance-macaroon=$LNOPS_REBALANCE_MACAROON"
+      else
+        echo "lnops: warning: $LNOPS_REBALANCE_MACAROON is missing or not readable; circular rebalances are off (run setup-host.sh)" >&2
+      fi
     fi
     if [ "${LNOPS_FORCE_DRY_RUN:-0}" = "1" ]; then
       extra="$extra --dry-run"

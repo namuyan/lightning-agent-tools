@@ -35,7 +35,7 @@ mkdir -p \
   "$LNOPS_DIR/agent/state/runs" "$LNOPS_DIR/agent/state/flags" "$LNOPS_DIR/agent/state/alerts" \
   "$LNOPS_DIR/agent/kb/peers" "$LNOPS_DIR/agent/kb/experiments" "$LNOPS_DIR/agent/kb/reports/weekly" \
   "$LNOPS_DIR/secrets/readonly" "$LNOPS_DIR/secrets/executor" "$LNOPS_DIR/secrets/loop" \
-  "$LNOPS_DIR/secrets/remote"
+  "$LNOPS_DIR/secrets/rebalance" "$LNOPS_DIR/secrets/remote"
 
 copy_once() { # src dst
   if [ ! -e "$2" ]; then cp "$1" "$2" && say "created  $2"; else say "kept     $2"; fi
@@ -53,17 +53,21 @@ copy_once "$LND_DIR/tls.cert"           "$LNOPS_DIR/secrets/readonly/tls.cert"
 copy_once "$macdir/readonly.macaroon"   "$LNOPS_DIR/secrets/readonly/readonly.macaroon"
 copy_once "$LND_DIR/tls.cert"           "$LNOPS_DIR/secrets/executor/tls.cert"
 
-exec_mac="$LNOPS_DIR/secrets/executor/executor.macaroon"
-if [ -e "$exec_mac" ]; then
-  say "kept     $exec_mac"
-elif command -v lncli >/dev/null 2>&1; then
-  # shellcheck disable=SC2046
-  lncli --network="$LND_NETWORK" bakemacaroon --save_to "$exec_mac" \
-    $(grep -v '^#' "$here/executor.perms")
-  say "created  $exec_mac (restricted)"
-else
-  say "MISSING  $exec_mac: lncli not found; bake it as in docs/lnops.md"
-fi
+bake_once() { # dst perms-file
+  if [ -e "$1" ]; then
+    say "kept     $1"
+  elif command -v lncli >/dev/null 2>&1; then
+    # shellcheck disable=SC2046
+    lncli --network="$LND_NETWORK" bakemacaroon --save_to "$1" \
+      $(grep -v '^#' "$2")
+    say "created  $1 (restricted)"
+  else
+    say "MISSING  $1: lncli not found; bake it as in docs/lnops.md"
+  fi
+}
+bake_once "$LNOPS_DIR/secrets/executor/executor.macaroon" "$here/executor.perms"
+# Circular rebalances: this one can pay. Delete the file to turn them off.
+bake_once "$LNOPS_DIR/secrets/rebalance/rebalance.macaroon" "$here/rebalance.perms"
 
 # 4. Loop credentials (optional; Loop features stay off without them).
 if [ -e "$LOOP_DIR/$LND_NETWORK/loop.macaroon" ]; then

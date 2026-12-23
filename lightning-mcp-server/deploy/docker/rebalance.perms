@@ -1,0 +1,12 @@
+# Permissions of rebalance.macaroon (circular rebalances, IMPL 18), one per
+# line. Read by docker/setup-host.sh and node/creds-sync.sh.
+#
+# SendPaymentV2 can pay anyone: lnd cannot restrict a macaroon to payments to
+# ourselves. It is therefore a separate file, mounted only into execute and
+# notify (approvals), never into feepolicy (charge-lnd) or the MCP servers.
+uri:/lnrpc.Lightning/GetInfo
+uri:/lnrpc.Lightning/ListChannels
+uri:/lnrpc.Lightning/QueryRoutes
+uri:/lnrpc.Lightning/AddInvoice
+uri:/routerrpc.Router/SendPaymentV2
+uri:/routerrpc.Router/TrackPaymentV2

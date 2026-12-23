@@ -343,7 +343,7 @@ func runCollect(argv []string) error {
 
 type execFlags struct {
 	dbPath, queueDir, approvals, haltFile, guardrails, stateDir string
-	loopURL, loopCert, loopMac                                  string
+	loopURL, loopCert, loopMac, rebalanceMac                    string
 	feePolicyFile, maintenance, chargeLnd, feeAt                string
 	forceDry, feeForceDry                                       bool
 	lnd                                                         lndFlags
@@ -359,6 +359,7 @@ func (f *execFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.loopURL, "loop-url", "https://localhost:8081", "loopd REST URL")
 	fs.StringVar(&f.loopCert, "loop-tlscert", "", "loopd tls.cert (enables Loop)")
 	fs.StringVar(&f.loopMac, "loop-macaroon", "", "loopd loop.macaroon (enables Loop)")
+	fs.StringVar(&f.rebalanceMac, "rebalance-macaroon", "", "macaroon that may pay (enables circular rebalances; see deploy/docker/rebalance.perms)")
 	fs.BoolVar(&f.forceDry, "dry-run", false, "force dry-run regardless of guardrails.yaml")
 	fs.BoolVar(&f.feeForceDry, "fee-policy-dry-run", false, "force charge-lnd runs (the fee table) into dry-run regardless of guardrails.yaml")
 	fs.StringVar(&f.feePolicyFile, "fee-policy-file", "/opt/lnops/approvals/fee_policy.json", "approved fee policy (written on approval)")
@@ -396,9 +397,6 @@ func (f *execFlags) build(withNode bool) (*executor.Executor, func(), error) {
 		ApprovalsDir: f.approvals, HaltFile: f.haltFile, Logf: stderrLogger("execute: "),
 		FeePolicyFile: f.feePolicyFile,
 	}
-	if len(g.RebalanceCmd) > 0 {
-		e.Rebalancer = &executor.CmdRebalancer{Args: g.RebalanceCmd}
-	}
 	if f.loopCert != "" && f.loopMac != "" {
 		lc, err := loopclient.New(f.loopURL, f.loopCert, f.loopMac)
 		if err != nil {
@@ -416,6 +414,19 @@ func (f *execFlags) build(withNode bool) (*executor.Executor, func(), error) {
 		closers = append(closers, func() { conn.Close() })
 		n := &executor.LndNode{LN: lnrpc.NewLightningClient(conn)}
 		e.Node, e.Channels = n, n
+		// Paying needs its own macaroon, mounted only where proposals are
+		// executed. Without it rebalances are refused at execution.
+		if f.rebalanceMac != "" {
+			cfg := f.lnd.cfg()
+			cfg.MacaroonPath = f.rebalanceMac
+			rc, err := nodegrpc.Dial(cfg)
+			if err != nil {
+				cleanup()
+				return nil, nil, fmt.Errorf("rebalancer: %w", err)
+			}
+			closers = append(closers, func() { rc.Close() })
+			e.Rebalancer = &executor.LndRebalancer{LN: lnrpc.NewLightningClient(rc), Router: routerrpc.NewRouterClient(rc)}
+		}
 	}
 	return e, cleanup, nil
 }

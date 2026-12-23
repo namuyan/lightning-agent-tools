@@ -71,7 +71,7 @@ journalctl --user -u lnops-lnd-watchdog.service -f
 | いつ | 何をするか |
 |---|---|
 | `~/.lnd/tls.cert`、`readonly.macaroon`、`~/.loop/mainnet/tls.cert`、`loop.macaroon` が変わったとき（`lnops-creds.path`） | `/opt/lnops/secrets/` の該当ファイルを置き換え（0600、古いものは `~/.local/state/lnops-creds/old/` に10件）、それを使うコンテナだけ再起動し、Telegram で知らせる |
-| lnd が `executor.macaroon` を受け付けなくなったとき（マカロンの鍵が作り直された） | 同じ権限（`docker/executor.perms`）で作り直して置き換え、`execute`・`notify` を再起動 |
+| lnd が `executor.macaroon` を受け付けなくなったとき（マカロンの鍵が作り直された） | 同じ権限（`docker/executor.perms`）で作り直して置き換え、`execute`・`notify` を再起動。`rebalance.macaroon` も同じ（`docker/rebalance.perms`） |
 | 毎日 04:40（`lnops-creds-check.timer`） | 上の同期 ＋ **コンテナが使うファイルで実際に lnd・loopd を呼んで通るか試す** ＋ 期限の確認 ＋ Loop DB のバックアップの古さの確認。結果を `OK: ...` か `PROBLEM: ...` で毎日1通送る |
 | tls.cert の期限が 21日以内になったとき | 自動で作り直す（下記） |
 

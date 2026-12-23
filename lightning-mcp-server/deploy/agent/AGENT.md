@@ -1,6 +1,6 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.12 (2026-12-22: shorter diary rules in 7.1)
+Version: 1.13 (2026-12-23: circular rebalances in 5.3 and 5.7)
 Read all of it at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
 **Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again **once**; if it still differs, continue with that copy and mention it in `open_items`. The `sha256` is always that of the whole file, also when you ask for one job's sections, so the two values are comparable.
@@ -191,6 +191,7 @@ The metrics:
 Direction: OUT means through this channel toward the peer, which uses OUR side. A channel whose card says `"balance": "our side nearly empty"` cannot forward OUT much until our side grows. The card's `balance` line says this in words; trust it over your own reading of local/remote.
 
 Rules:
+- **For a rebalance, predict sales**: `metric` must be `fwd_out_sat` or `fee_earned_sat`, `op` must be `at_least`, `value` above 0, on the refilled channel. The refill itself raises `local_ratio`, so the server refuses balance predictions here. `flow_30d_out_sat` of the candidate is your starting point: for 14 days, about half of it.
 - **You never grade your own predictions.** The server records the starting value when the proposal takes effect and grades it on the due date. You only read the results.
 - Predict what the data supports, not what you hope. A modest prediction that comes true is worth more than a bold one that misses.
 - Use `high` only when the recent data clearly points that way. The scorecard tells you if you are overconfident.
@@ -265,11 +266,18 @@ Always prefer the cheapest action that can work:
 | Order | Action | Use when |
 |---|---|---|
 | 1 | Fee change (including inbound discount) | Almost always try this first. It costs nothing. With an active fee policy, outbound fees come from the table (5.8) |
-| 2 | Circular rebalance | The candidate shows `cost_ppm < earn_ppm` and budget remains |
+| 2 | Circular rebalance | There is a `rebalance` candidate and you expect the refilled sats to be sold (see below) |
 | 3 | Loop Out / Loop In | Candidate shows Loop is cheaper than rebalance, and budget remains |
 | 4 | Do nothing | Channel is idle and unimportant, or budget is used up |
 
 If `budget.remaining_sat` is 0 or below, only fee changes are allowed.
+
+**Circular rebalance.** You decide only: refill or not, and how much. The server finds the route, sets the fee ceiling and pays. Look at three facts of the candidate:
+- `cost_rate_pct`: the quote plus what the source channel would have earned, as % of what the target earns. Above 50 is expensive, above 100 loses money.
+- `stock_days_after`: how many days the refilled balance lasts at the outflow of the last 30 days. Above 30 is slow. If it is missing, nothing was sold: skip.
+- `recovery_rate_90d` (if present): fees earned after earlier refills ÷ their cost. Below 1 means they did not pay back.
+
+If the sale is doubtful, use `modify` with a smaller `amount_sat`, or skip.
 
 Paid candidates already contain the cost ceiling (`max_fee_ppm` or `max_cost_sat`) and are inside the budget when they are created. You may make them **smaller** with `modify` (smaller `amount_sat`, lower `max_fee_ppm` / `max_cost_sat`), never larger. Rebalances and Loop swaps go to the human for approval; you will see the result in `recent_results`.
 

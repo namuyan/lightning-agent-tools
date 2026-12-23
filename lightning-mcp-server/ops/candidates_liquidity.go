@@ -23,6 +23,43 @@ type LiquidityInput struct {
 	// Onchain is the wallet's spendable on-chain balance. Opens and Loop In
 	// are paid from it; with Known false nothing is filtered.
 	Onchain OnchainBalance
+	// Quote asks lnd for the cheapest circular route. nil: not available
+	// (the fee ceiling is then the absolute one).
+	Quote RebalanceQuoter
+	// Rebalances is the history per target channel (facts only).
+	Rebalances map[string]RebalanceRecord
+}
+
+type rebalancePlan struct {
+	amt, maxPPM, quotePPM int64
+	quoted                bool
+}
+
+// planRebalance finds the amount and the fee ceiling for one source: the
+// largest amount lnd knows a route for (halving on failure), shrunk until
+// the worst case fits the budget. nil when nothing fits.
+func planRebalance(from, to ChannelMetrics, want, budgetSat, ceiling int64, l Limits, quote RebalanceQuoter) *rebalancePlan {
+	const step = 10_000
+	p := &rebalancePlan{amt: floorTo(want, step), maxPPM: ceiling, quotePPM: ceiling}
+	if quote != nil {
+		for ; p.amt >= l.RebalanceMinAmountSat; p.amt = floorTo(p.amt/2, step) {
+			if q, ok := quote(from, to, p.amt); ok && q <= ceiling {
+				p.quotePPM, p.quoted = q, true
+				break
+			}
+		}
+		if !p.quoted {
+			return nil
+		}
+		p.maxPPM = l.RebalanceCapPPM(to.FeePPM, p.quotePPM)
+	}
+	if p.amt*p.maxPPM/1_000_000 > budgetSat {
+		p.amt = floorTo(budgetSat*1_000_000/p.maxPPM, step)
+	}
+	if p.amt < l.RebalanceMinAmountSat || budgetSat <= 0 {
+		return nil
+	}
+	return p
 }
 
 // loopInOnchainMarginSat is kept free for the Loop In HTLC's miner fee.
@@ -97,11 +134,15 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 		if !eligible(m, h) || m.LocalRatio() < 0.6 {
 			continue
 		}
-		sources = append(sources, &src{m, m.LocalSat - m.CapacitySat/2})
+		sources = append(sources, &src{m, m.LocalSat - int64(float64(m.CapacitySat)*RebalanceKeepRatio)})
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].excess > sources[j].excess })
 
 	rebalanced := map[string]bool{}
+	peerChans := map[string]int{}
+	for _, m := range ms {
+		peerChans[m.PeerPubkey]++
+	}
 
 	// ---------------------------------------------------------- rebalance
 	for _, m := range ms {
@@ -112,45 +153,71 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 		if m.Flow30dOutSat == 0 && m.FailedInsufficient30d == 0 {
 			continue // idle: refilling it would be wasted money
 		}
-		maxPPM := int64(math.Floor(float64(m.FeePPM) * l.RebalanceFeeFactor))
-		if maxPPM < 10 {
+		ceiling := l.RebalanceMaxPPM(m.FeePPM)
+		if ceiling < 10 {
 			continue
 		}
-		deficit := m.CapacitySat/2 - m.LocalSat
-		for _, s := range sources {
-			if s.excess < l.RebalanceMinAmountSat || s.m.ChanID == m.ChanID {
-				continue
-			}
-			amt := floorTo(min64(deficit, s.excess, l.RebalanceMaxAmountSat), 10_000)
-			if amt < l.RebalanceMinAmountSat {
-				continue
-			}
-			maxCost := amt * maxPPM / 1_000_000
-			if maxCost > remaining || maxCost > rebalanceLeft {
-				continue
-			}
-			s.excess -= amt
-			remaining -= maxCost
-			rebalanceLeft -= maxCost
-			rebalanced[m.ChanID] = true
-			out = append(out, Candidate{
-				Kind: "rebalance", Type: ActionRebalance, ChanID: m.ChanID, PeerPubkey: m.PeerPubkey,
-				Action:  map[string]any{"from_chan": s.m.ChanID, "to_chan": m.ChanID, "amount_sat": amt, "max_fee_ppm": maxPPM},
-				Current: map[string]any{"amount_sat": int64(0), "max_fee_ppm": int64(0), "local_ratio": round2(m.LocalRatio())},
-				Reason:  "local_light_circular_rebalance",
-				Facts: map[string]any{
-					"target_fee_ppm": m.FeePPM, "earn_ppm": m.FeePPM, "max_cost_sat": maxCost,
-					"source_local_ratio": round2(s.m.LocalRatio()), "target_local_ratio": round2(m.LocalRatio()),
-					"flow_30d_out_sat": m.Flow30dOutSat, "failed_insufficient_30d": m.FailedInsufficient30d,
-					"budget_remaining_sat": in.Budget.RemainingSat,
-				},
-				ExpectedEffect: fmt.Sprintf("Move %d sat from %s to %s for at most %d sat (%d ppm < earn %d ppm); target local ratio %.2f→~%.2f.",
-					amt, s.m.ChanID, m.ChanID, maxCost, maxPPM, m.FeePPM, m.LocalRatio(),
-					float64(m.LocalSat+amt)/float64(m.CapacitySat)),
-				Health: h.Label,
-			})
-			break
+		// The payment is steered by the last hop's node, not by channel: with
+		// two channels to one peer it could come back through the other.
+		if peerChans[m.PeerPubkey] > 1 {
+			continue
 		}
+		deficit := int64(float64(m.CapacitySat)*RebalanceKeepRatio) - m.LocalSat
+		var best *rebalancePlan
+		var bestSrc *src
+		for _, s := range sources {
+			if s.m.PeerPubkey == m.PeerPubkey {
+				continue
+			}
+			p := planRebalance(s.m, m, min64(deficit, s.excess, l.RebalanceMaxAmountSat),
+				min64(remaining, rebalanceLeft), ceiling, l, in.Quote)
+			if p != nil && (best == nil || p.quotePPM+s.m.FeePPM < best.quotePPM+bestSrc.m.FeePPM) {
+				best, bestSrc = p, s
+			}
+		}
+		if best == nil {
+			continue
+		}
+		s, amt, maxPPM := bestSrc, best.amt, best.maxPPM
+		maxCost := amt * maxPPM / 1_000_000
+		s.excess -= amt
+		remaining -= maxCost
+		rebalanceLeft -= maxCost
+		rebalanced[m.ChanID] = true
+		f := RebalanceFigures{AmountSat: amt, MaxPPM: maxPPM, QuotePPM: best.quotePPM, Quoted: best.quoted,
+			SourceFeePPM: s.m.FeePPM, TargetFeePPM: m.FeePPM, TargetLocalSat: m.LocalSat, Outflow30dSat: m.Flow30dOutSat}
+		facts := map[string]any{
+			"target_fee_ppm": m.FeePPM, "earn_ppm": m.FeePPM, "source_fee_ppm": s.m.FeePPM, "max_cost_sat": maxCost,
+			"cost_rate_pct":      int64(math.Round(f.CostRate() * 100)),
+			"source_local_ratio": round2(s.m.LocalRatio()), "target_local_ratio": round2(m.LocalRatio()),
+			"flow_30d_out_sat": m.Flow30dOutSat, "failed_insufficient_30d": m.FailedInsufficient30d,
+			"budget_remaining_sat": in.Budget.RemainingSat,
+		}
+		expected := "no quote"
+		if best.quoted {
+			facts["quote_ppm"], facts["quote_cost_sat"] = best.quotePPM, amt*best.quotePPM/1_000_000
+			expected = fmt.Sprintf("quote %d ppm", best.quotePPM)
+		}
+		if d, ok := f.StockDays(); ok {
+			facts["stock_days_after"] = int64(math.Round(d))
+		}
+		if r, ok := in.Rebalances[m.ChanID]; ok && r.Payments+r.Failed > 0 {
+			facts["rebalances_90d"], facts["rebalances_failed_90d"] = r.Payments, r.Failed
+			if v, ok := r.RecoveryRate(); ok {
+				facts["recovery_rate_90d"] = round2(v)
+			}
+		}
+		out = append(out, Candidate{
+			Kind: "rebalance", Type: ActionRebalance, ChanID: m.ChanID, PeerPubkey: m.PeerPubkey,
+			Action:  map[string]any{"from_chan": s.m.ChanID, "to_chan": m.ChanID, "amount_sat": amt, "max_fee_ppm": maxPPM},
+			Current: map[string]any{"amount_sat": int64(0), "max_fee_ppm": int64(0), "local_ratio": round2(m.LocalRatio())},
+			Reason:  "local_light_circular_rebalance",
+			Facts:   facts,
+			ExpectedEffect: fmt.Sprintf("Move %d sat from %s to %s for at most %d sat (%s, ceiling %d ppm, earn %d ppm); target local ratio %.2f→~%.2f.",
+				amt, s.m.ChanID, m.ChanID, maxCost, expected, maxPPM, m.FeePPM, m.LocalRatio(),
+				float64(m.LocalSat+amt)/float64(m.CapacitySat)),
+			Health: h.Label,
+		})
 	}
 
 	// ---------------------------------------------------------- loop
@@ -217,7 +284,7 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 				Facts: map[string]any{"quote_cost_ppm": ppm, "quote_amount_sat": q.AmountSat, "worst_case_cost_sat": est,
 					"flow_30d_out_sat": m.Flow30dOutSat, "failed_insufficient_30d": m.FailedInsufficient30d,
 					"budget_remaining_sat": in.Budget.RemainingSat, "onchain_spendable_sat": in.Onchain.factValue(),
-					"note": "no rebalance source was available"},
+					"note": "no rebalance source or route was available"},
 				ExpectedEffect: fmt.Sprintf("Loop In %d sat via this peer (worst case ~%d sat, %d ppm) raises local ratio %.2f→~%.2f. Needs on-chain funds.",
 					amt, est, ppm, ratio, float64(m.LocalSat+amt)/float64(m.CapacitySat)),
 				Health: h.Label,

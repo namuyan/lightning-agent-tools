@@ -2,7 +2,6 @@ package executor
 
 import (
 	"fmt"
-	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -18,8 +17,16 @@ type EvalContext struct {
 	Cur        CurrentPolicy // our policy on the proposal's channel
 	Target     CurrentPolicy // rebalance: policy of to_chan
 	LastChange time.Time
-	Budget     ops.Budget
-	LoopTerms  ops.LoopTerms
+	// Rebalance: both channels, read live, and the figures for the guide
+	// limits.
+	From, To      RebalanceSide
+	QuotePPM      int64
+	Quoted        bool
+	Outflow30dSat int64
+	Rebalances    ops.RebalanceRecord
+
+	Budget    ops.Budget
+	LoopTerms ops.LoopTerms
 
 	ABGroup     string
 	FromABGroup string // rebalance: group of from_chan
@@ -140,7 +147,7 @@ func (g Guardrails) EvaluateRisk(p ops.Proposal, ec EvalContext) (Decision, ops.
 	case IsPolicyAction(p.Type):
 		d = g.evalPolicy(p, ec, &risk)
 	case p.Type == ops.ActionRebalance:
-		d = g.evalRebalance(p, ec)
+		d = g.evalRebalance(p, ec, &risk)
 	case p.Type == ops.ActionLoopOut || p.Type == ops.ActionLoopIn:
 		d = g.evalLoop(p, ec)
 	case p.Type == ops.ActionOpenChannel:
@@ -234,12 +241,10 @@ func (g Guardrails) evalPolicy(p ops.Proposal, ec EvalContext, risk *ops.Risk) D
 	return Decision{VerdictAuto, ""}
 }
 
-// RebalanceMaxPPM is the most a rebalance into a channel may cost.
-func (g Guardrails) RebalanceMaxPPM(targetFeePPM int64) int64 {
-	return int64(math.Floor(float64(targetFeePPM) * g.Limits.RebalanceFeeFactor))
-}
-
-func (g Guardrails) evalRebalance(p ops.Proposal, ec EvalContext) Decision {
+// evalRebalance checks the six absolute limits of a rebalance (fee ceiling,
+// amount, 24 h spend, budget, balance of both ends, channel state) and then
+// sets the risk level from the two guide limits (IMPL 18).
+func (g Guardrails) evalRebalance(p ops.Proposal, ec EvalContext, risk *ops.Risk) Decision {
 	l := g.Limits
 	if err := onlyKeys(p.Action, "from_chan", "to_chan", "amount_sat", "max_fee_ppm"); err != nil {
 		return reject("%s", err)
@@ -247,6 +252,9 @@ func (g Guardrails) evalRebalance(p ops.Proposal, ec EvalContext) Decision {
 	from, to := strAct(p, "from_chan"), strAct(p, "to_chan")
 	if !chanRe.MatchString(from) || !chanRe.MatchString(to) || from == to {
 		return reject("from_chan and to_chan must be two different channel ids")
+	}
+	if p.Target.ChanID != "" && p.Target.ChanID != to {
+		return reject("target.chan_id must be to_chan")
 	}
 	amt, ok1, _ := num(p.Action, "amount_sat")
 	ppm, ok2, _ := num(p.Action, "max_fee_ppm")
@@ -259,7 +267,7 @@ func (g Guardrails) evalRebalance(p ops.Proposal, ec EvalContext) Decision {
 	if !ec.Target.Known {
 		return reject("policy of to_chan %s unknown", to)
 	}
-	if limit := g.RebalanceMaxPPM(ec.Target.FeePPM); ppm <= 0 || ppm > limit {
+	if limit := l.RebalanceMaxPPM(ec.Target.FeePPM); ppm <= 0 || ppm > limit {
 		return reject("max_fee_ppm %d exceeds %d (to_chan fee %d ppm x %.2f)", ppm, limit, ec.Target.FeePPM, l.RebalanceFeeFactor)
 	}
 	cost := amt * ppm / 1_000_000
@@ -269,6 +277,28 @@ func (g Guardrails) evalRebalance(p ops.Proposal, ec EvalContext) Decision {
 	if left := l.RebalanceDailyBudgetSat - ec.Budget.Rebalance24hSat; cost > left {
 		return reject("max cost %d sat exceeds the 24 h rebalance budget left (%d sat)", cost, left)
 	}
+	for _, s := range []struct {
+		name string
+		c    RebalanceSide
+	}{{"from_chan", ec.From}, {"to_chan", ec.To}} {
+		switch {
+		case !s.c.Known || s.c.CapacitySat <= 0:
+			return reject("state of %s unknown", s.name)
+		case !s.c.Active:
+			return reject("%s is not active (peer offline?)", s.name)
+		case s.c.Disabled:
+			return reject("%s is disabled by one side", s.name)
+		case s.c.Critical:
+			return reject("%s is critical", s.name)
+		}
+	}
+	if after := float64(ec.From.LocalSat-amt) / float64(ec.From.CapacitySat); after < ops.RebalanceKeepRatio {
+		return reject("from_chan would fall to %.0f%% on our side (must keep %.0f%%)", after*100, ops.RebalanceKeepRatio*100)
+	}
+	if after := float64(ec.To.LocalSat+amt) / float64(ec.To.CapacitySat); after > ops.RebalanceKeepRatio {
+		return reject("to_chan would rise to %.0f%% on our side (at most %.0f%%)", after*100, ops.RebalanceKeepRatio*100)
+	}
+	*risk = ops.RebalanceRisk(ec.rebalanceFigures(amt, ppm), l)
 	return Decision{VerdictAuto, ""}
 }
 

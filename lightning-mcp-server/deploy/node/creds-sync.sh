@@ -51,6 +51,7 @@ NOTIFY_YAML=${NOTIFY_YAML:-$LNOPS_DIR/notify/notify.yaml}
 CREDS_TELEGRAM=${CREDS_TELEGRAM:-1}
 TG_API=${TG_API:-https://api.telegram.org}
 PERMS_FILE=${PERMS_FILE:-$LNOPS_DIR/node/executor.perms}
+REBALANCE_PERMS_FILE=${REBALANCE_PERMS_FILE:-$LNOPS_DIR/node/rebalance.perms}
 HOST=$(hostname)
 
 macdir="$LND_DIR/data/chain/bitcoin/$LND_NETWORK"
@@ -149,25 +150,28 @@ executor_ok() {
 }
 lnd_answers() { lnc "$macdir/readonly.macaroon" "$LND_DIR/tls.cert" getinfo >/dev/null 2>&1; }
 
-rebake_executor() {
-  dst="$S/executor/executor.macaroon"
-  [ -d "$S/executor" ] || return 0
-  if [ ! -s "$PERMS_FILE" ]; then say "executor.macaroon is rejected by lnd and $PERMS_FILE is missing, so I cannot re-bake it. Please run setup-host.sh."; return 1; fi
-  if [ "$AUTO_REBAKE" != 1 ]; then say "executor.macaroon is rejected by lnd (AUTO_REBAKE=0). Delete it and run setup-host.sh."; return 1; fi
-  tmp="$STATE_DIR/executor.macaroon.new"; rm -f "$tmp"
+# rebake <dir> <name> <perms file> <services...>: bake secrets/<dir>/<name> again.
+rebake() {
+  dir=$1; name=$2; perms=$3; shift 3
+  dst="$S/$dir/$name"
+  [ -d "$S/$dir" ] || return 0
+  if [ ! -s "$perms" ]; then say "$name is rejected by lnd and $perms is missing, so I cannot re-bake it. Please run setup-host.sh."; return 1; fi
+  if [ "$AUTO_REBAKE" != 1 ]; then say "$name is rejected by lnd (AUTO_REBAKE=0). Delete it and run setup-host.sh."; return 1; fi
+  tmp="$STATE_DIR/$name.new"; rm -f "$tmp"
   # shellcheck disable=SC2046
   if timeout 30 "$LNCLI" --lnddir="$LND_DIR" --network="$LND_NETWORK" bakemacaroon --save_to "$tmp" \
-       $(grep -v '^#' "$PERMS_FILE") >/dev/null 2>&1 &&
+       $(grep -v '^#' "$perms") >/dev/null 2>&1 &&
      lnc "$tmp" "$LND_DIR/tls.cert" getinfo >/dev/null 2>&1; then
     install_file "$tmp" "$dst"; rm -f "$tmp"
-    CHANGED="$CHANGED executor/executor.macaroon(re-baked)"
-    add_restart execute notify feepolicy
+    CHANGED="$CHANGED $dir/$name(re-baked)"
+    add_restart "$@"
     return 0
   fi
   rm -f "$tmp"
-  say "executor.macaroon is rejected by lnd and re-baking it FAILED. Execution and Telegram approvals will not work. Please check."
+  say "$name is rejected by lnd and re-baking it FAILED. Execution and Telegram approvals will not work. Please check."
   return 1
 }
+rebalance_ok() { lnc "$S/rebalance/rebalance.macaroon" "$LND_DIR/tls.cert" getinfo >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------- sync
 do_sync() {
@@ -182,7 +186,10 @@ do_sync() {
   # executor.macaroon is baked, not copied: if lnd answers but rejects it,
   # lnd's macaroon root key changed (macaroons.db reset). Bake a new one.
   if [ -s "$S/executor/executor.macaroon" ] && ! executor_ok && lnd_answers; then
-    rebake_executor || true
+    rebake executor executor.macaroon "$PERMS_FILE" execute notify feepolicy || true
+  fi
+  if [ -s "$S/rebalance/rebalance.macaroon" ] && ! rebalance_ok && lnd_answers; then
+    rebake rebalance rebalance.macaroon "$REBALANCE_PERMS_FILE" execute notify || true
   fi
   restart_containers
   if [ -n "$CHANGED" ]; then
@@ -198,6 +205,10 @@ test_readonly() {
 test_executor() {
   [ -s "$S/executor/executor.macaroon" ] || { echo "missing"; return; }
   lnc "$S/executor/executor.macaroon" "$S/executor/tls.cert" getinfo >/dev/null 2>&1 && echo ok || echo "lnd rejects executor copy"
+}
+test_rebalance() {
+  [ -s "$S/rebalance/rebalance.macaroon" ] || { echo "missing"; return; }
+  rebalance_ok && echo ok || echo "lnd rejects rebalance.macaroon"
 }
 test_loop() {
   loop_present || { echo "not installed"; return; }
@@ -322,9 +333,10 @@ do_check() {
     loop_days=$(days_left "$loopnet/tls.cert" || echo "?")
   fi
 
-  r=$(test_readonly); e=$(test_executor); l=$(test_loop)
+  r=$(test_readonly); e=$(test_executor); b=$(test_rebalance); l=$(test_loop)
   [ "$r" = ok ] || problems="$problems; readonly: $r"
   case "$e" in ok|missing) ;; *) problems="$problems; executor: $e" ;; esac
+  case "$b" in ok|missing) ;; *) problems="$problems; rebalance: $b" ;; esac
   case "$l" in ok|"not installed") ;; *) problems="$problems; loop: $l" ;; esac
   age=$(loop_backup_age)
   if loop_present; then
@@ -333,7 +345,7 @@ do_check() {
     fi
   fi
 
-  summary="lnd cert ${lnd_days}d, loop cert ${loop_days}d, readonly $r, executor $e, loop $l, loop DB backup ${age}h ago"
+  summary="lnd cert ${lnd_days}d, loop cert ${loop_days}d, readonly $r, executor $e, rebalance $b, loop $l, loop DB backup ${age}h ago"
   if [ -n "$problems" ]; then
     say "PROBLEM: ${problems#; }  ($summary)"
     return 1
@@ -356,6 +368,7 @@ status() {
   done
   echo "test readonly: $(test_readonly)"
   echo "test executor: $(test_executor)"
+  echo "test rebalance: $(test_rebalance)"
   echo "test loop:     $(test_loop)"
   a=$(loop_backup_age); [ "$a" = never ] && echo "loop DB backup: never" || echo "loop DB backup: $a h ago"
   echo "compose dir: ${COMPOSE_DIR:-NOT SET}"

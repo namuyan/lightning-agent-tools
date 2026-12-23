@@ -2,15 +2,19 @@ package collector
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"sort"
 	"strconv"
 	"time"
 
+	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/nodegrpc"
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // StreamFailedHTLCs subscribes to lnd's HTLC event stream and records
@@ -154,6 +158,7 @@ func (c *Collector) RebalanceCosts(ctx context.Context) error {
 		}
 		c.ourPubkey = gi.IdentityPubkey
 	}
+	c.settleInflight(ctx)
 	offset, _ := strconv.ParseUint(c.Store.GetMeta("payments_index"), 10, 64)
 	for page := 0; page < 100; page++ {
 		resp, err := c.LN.ListPayments(ctx, &lnrpc.ListPaymentsRequest{
@@ -163,46 +168,8 @@ func (c *Collector) RebalanceCosts(ctx context.Context) error {
 			return err
 		}
 		for _, p := range resp.Payments {
-			if p.Status != lnrpc.Payment_SUCCEEDED {
-				continue
-			}
-			for _, h := range p.Htlcs {
-				if h.Status != lnrpc.HTLCAttempt_SUCCEEDED || h.Route == nil || len(h.Route.Hops) < 2 {
-					continue
-				}
-				last := h.Route.Hops[len(h.Route.Hops)-1]
-				if last.PubKey != c.ourPubkey {
-					continue // a normal payment, not a rebalance
-				}
-				first := h.Route.Hops[0]
-				// The rebalanced channel is the one the payment came back in on.
-				target := strconv.FormatUint(last.ChanId, 10)
-				ts := h.ResolveTimeNs / 1e9
-				from := strconv.FormatUint(first.ChanId, 10)
-				// A rebalance into target right after lnops executed one is
-				// the agent's; anything else was run by the owner.
-				origin := ops.OriginOwner
-				if c.Store.AgentStartedRebalance(target, ts) {
-					origin = ops.OriginAgent
-				}
-				stored, err := c.Store.UpsertLiquidityCost(ops.LiquidityCost{
-					Ref:       fmt.Sprintf("rebalance:%s:%d", p.PaymentHash, h.AttemptId),
-					TS:        ts,
-					Kind:      "rebalance",
-					ChanID:    target,
-					AmountSat: h.Route.TotalAmtMsat/1000 - h.Route.TotalFeesMsat/1000,
-					CostSat:   (h.Route.TotalFeesMsat + 999) / 1000,
-					Detail:    fmt.Sprintf("from=%s to=%s", from, target),
-					Origin:    origin,
-				})
-				if err != nil {
-					return err
-				}
-				if stored == ops.OriginOwner {
-					if _, err := c.Store.VoidForOwnerAction([]string{from, target}, ts, "rebalance:"+p.PaymentHash); err != nil {
-						return err
-					}
-				}
+			if err := c.recordRebalance(p, ""); err != nil {
+				return err
 			}
 		}
 		if resp.LastIndexOffset > offset {
@@ -214,6 +181,117 @@ func (c *Collector) RebalanceCosts(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// recordRebalance stores the cost of a payment that came back to us. origin
+// "" means: work out who started it.
+func (c *Collector) recordRebalance(p *lnrpc.Payment, origin string) error {
+	for _, part := range nodegrpc.RebalanceParts(p, c.ourPubkey) {
+		o := origin
+		if o == "" {
+			// A rebalance into the target right after lnops executed one is
+			// the agent's; anything else was run by the owner.
+			o = ops.OriginOwner
+			if c.Store.AgentStartedRebalance(part.To, part.TS) {
+				o = ops.OriginAgent
+			}
+		}
+		stored, err := c.Store.RecordRebalance(part, o)
+		if err != nil {
+			return err
+		}
+		if stored == ops.OriginOwner {
+			if _, err := c.Store.VoidForOwnerAction([]string{part.From, part.To}, part.TS, "rebalance:"+p.PaymentHash); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// settleInflight looks up rebalances whose result the executor did not see
+// (the payment outlived its wait, or the process died) and replaces the
+// reserved worst-case cost with the actual one.
+func (c *Collector) settleInflight(ctx context.Context) {
+	open, err := c.Store.InflightRebalances()
+	if err != nil {
+		c.logf("rebalances in flight: %v", err)
+		return
+	}
+	if c.Router == nil {
+		return
+	}
+	for _, r := range open {
+		result := ""
+		p, err := c.lookupPayment(ctx, r.Hash)
+		switch {
+		case status.Code(err) == codes.NotFound:
+			// lnd never got the payment (we died in between). Leave a fresh
+			// reservation alone: the executor may be about to pay.
+			if c.now().Unix()-r.TS < 3600 {
+				continue
+			}
+		case err != nil:
+			c.logf("rebalance %s: %v", r.Hash, err)
+			continue
+		case p.Status == lnrpc.Payment_SUCCEEDED:
+			if err := c.recordRebalance(p, r.Origin); err != nil {
+				c.logf("rebalance %s: %v", r.Hash, err)
+				continue
+			}
+			result = "結果待ちだったリバランスが成功しました。実費を記録しました。"
+		case p.Status != lnrpc.Payment_FAILED:
+			continue // still in flight
+		default:
+			result = "結果待ちだったリバランスは失敗で終わりました。費用はかかっていません。"
+		}
+		if err := c.Store.ReleaseRebalance(r.Hash); err != nil {
+			c.logf("rebalance %s: %v", r.Hash, err)
+			continue
+		}
+		c.logf("rebalance %s: reservation released (%s)", r.Hash, result)
+		if result != "" && c.Queue != nil {
+			c.alert("rebalance:"+r.Hash, "rebalance_result", "", result+"\npayment: "+r.Hash, nil)
+		}
+	}
+}
+
+func (c *Collector) lookupPayment(ctx context.Context, hash string) (*lnrpc.Payment, error) {
+	h, err := hex.DecodeString(hash)
+	if err != nil {
+		return nil, err
+	}
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// The first message is the current state.
+	st, err := c.Router.TrackPaymentV2(tctx, &routerrpc.TrackPaymentRequest{PaymentHash: h})
+	if err != nil {
+		return nil, err
+	}
+	return st.Recv()
+}
+
+// quoter prices circular rebalances with lnd's route finding (readonly).
+func (c *Collector) quoter(ctx context.Context) ops.RebalanceQuoter {
+	if c.ourPubkey == "" {
+		gi, err := c.LN.GetInfo(ctx, &lnrpc.GetInfoRequest{})
+		if err != nil {
+			// No quote, no rebalance candidates today.
+			c.logf("rebalance quotes: %v", err)
+			return func(_, _ ops.ChannelMetrics, _ int64) (int64, bool) { return 0, false }
+		}
+		c.ourPubkey = gi.IdentityPubkey
+	}
+	return func(from, to ops.ChannelMetrics, amt int64) (int64, bool) {
+		qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		ppm, err := nodegrpc.QuoteRebalance(qctx, c.LN, c.ourPubkey, from.ChanID, to.ChanID, to.PeerPubkey, amt)
+		if err != nil {
+			c.logf("rebalance quote %s -> %s, %d sat: %v", from.ChanID, to.ChanID, amt, err)
+			return 0, false
+		}
+		return ppm, true
+	}
 }
 
 // Graph stores a daily summary of the 300 largest nodes in the graph

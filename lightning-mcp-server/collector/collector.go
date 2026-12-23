@@ -479,7 +479,7 @@ func (c *Collector) Derive(ctx context.Context, force bool) error {
 			l.FeePolicyActive = true
 		}
 	}
-	res, err := c.Store.Derive(now, date, c.Health, l, force)
+	res, err := c.Store.Derive(now, date, c.Health, l, force, c.quoter(ctx))
 	if err != nil {
 		return err
 	}

@@ -257,6 +257,9 @@ func ValidateFree(p FreeProposal, allowed []string) error {
 	if needsChan && p.Target.ChanID == "" {
 		ve.add("target.chan_id is required for type %q", p.Type)
 	}
+	if p.Type == ActionRebalance && p.Action["to_chan"] != p.Target.ChanID {
+		ve.add("target.chan_id must be the refilled channel (action.to_chan) for a rebalance")
+	}
 	if p.Type == ActionOpenChannel && p.Target.PeerPubkey == "" {
 		ve.add("target.peer_pubkey is required for open_channel")
 	}

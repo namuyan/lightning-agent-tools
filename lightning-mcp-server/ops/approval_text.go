@@ -92,6 +92,9 @@ func ApprovalTextJA(p Proposal, reason string, risk *Risk) string {
 	if lines := ActionLinesJA(p); len(lines) > 0 {
 		b.WriteString("\n内容（現在 → 提案）:\n" + strings.Join(lines, "\n") + "\n")
 	}
+	if risk != nil && len(risk.Notes) > 0 {
+		b.WriteString("\n判断材料（サーバーの計算）:\n・" + strings.Join(risk.Notes, "\n・") + "\n")
+	}
 	if s := strings.TrimSpace(p.SummaryJA); s != "" {
 		b.WriteString("\nエージェントの説明:\n" + s + "\n")
 	} else {

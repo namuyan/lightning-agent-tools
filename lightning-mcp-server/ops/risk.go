@@ -49,6 +49,8 @@ type Risk struct {
 	Level string     `json:"level"`
 	Ratio float64    `json:"ratio"`
 	Items []RiskItem `json:"items,omitempty"`
+	// Notes are facts for the owner's approval screen (Japanese).
+	Notes []string `json:"notes,omitempty"`
 }
 
 func (r *Risk) add(ratio float64, text, ja string) {

@@ -14,7 +14,7 @@ an LLM agent that can **only read and propose**.
 |---|---|---|---|
 | `serve` | `lnagent` | `readonly.macaroon`, `ops.db` read-only (`mode=ro`) | MCP server for the agent: `ops_*` tools (+ optional `node_*` live checks) |
 | `collect` | `lncollect` | `readonly.macaroon`, `ops.db` read-write | Polls lnd, writes `ops.db`, daily health scores + fee candidates, alerts |
-| `execute` | `lnexec` | restricted lnd macaroon, loopd macaroon, rebalancer, LNDg password | Re-validates queued proposals, applies `guardrails.yaml`, executes / queues for approval / rejects, writes the ledger. Also: Loop quotes (`quotes`), A/B groups (`ab-assign`, `ab-sync`). **No MCP.** |
+| `execute` | `lnexec` | restricted lnd macaroon, rebalance macaroon (can pay), loopd macaroon, LNDg password | Re-validates queued proposals, applies `guardrails.yaml`, executes / queues for approval / rejects, writes the ledger. Also: Loop quotes (`quotes`), A/B groups (`ab-assign`, `ab-sync`). **No MCP.** |
 | `notify` | `lnexec` | `notify.yaml` (Telegram / SMTP / webhook secrets) | Sends alerts, agent flags and approval requests; optional Telegram `/approve` `/reject` `/halt` from one chat |
 
 Running the binary without a subcommand keeps the upstream behaviour (LNC
@@ -39,7 +39,7 @@ and two `go.mod` lines that promote already-present indirect dependencies
 | `ops/mcptools/` | The 12 `ops_*` MCP tools (§16.2) and `--profile` filtering |
 | `nodegrpc/` | Direct gRPC dial with TLS + macaroon (refuses `admin.macaroon`), read-only `node_*` tools |
 | `collector/` | Polling jobs (§4.2), daily derivation, alerts |
-| `executor/` | Guardrails (YAML), evaluation, queue processing, approvals, HALT; lnd policy/open/close, Loop swaps, external rebalancer, experiments, A/B pairing |
+| `executor/` | Guardrails (YAML), evaluation, queue processing, approvals, HALT; lnd policy/open/close, Loop swaps, circular rebalances, experiments, A/B pairing |
 | `loopclient/` | loopd REST client (no extra Go dependencies) |
 | `lndgclient/` | LNDg API client (per-channel `auto_fees`) |
 | `notify/` | Telegram / SMTP / webhook delivery and Telegram commands |
@@ -183,7 +183,8 @@ sudo -u lncollect touch /opt/lnops/control/MAINTENANCE           # planned downt
 |---|---|
 | Failed HTLCs | `collect` subscribes to lnd's HTLC event stream (readonly macaroon) and stores link failures with their `FailureDetail` (`INSUFFICIENT_BALANCE`, ...) in `failed_htlcs`. |
 | Actual liquidity costs | `liquidity_costs` is the budget's source of truth: circular rebalances are reconciled from lnd payments to ourselves (`collect`, job `payments`), Loop swaps from loopd `ListSwaps` (`execute quotes`), opens from the funding tx fee. Executor estimates are replaced by actual values. |
-| Rebalance candidates | Local ≤ 20 % for ≥ 7 days, watch/danger, and the channel earns (30 d outflow or insufficient-balance failures). Source = a channel ≥ 60 % local. Max fee = target fee ppm × `rebalance_fee_factor` (0.8), within budget and the 24 h rebalance cap. Executed with `rebalance_cmd` (e.g. rebalance-lnd). |
+| Rebalance candidates | Local ≤ 20 % for ≥ 7 days, watch/danger, and the channel earns (30 d outflow or insufficient-balance failures). Source = a channel ≥ 60 % local. lnd is asked for the cheapest circular route from each source (`QueryRoutes`, halving the amount when there is none); the source with the lowest quote + own fee wins. Fee ceiling = quote × `rebalance_quote_factor` (2), never above target fee ppm × `rebalance_fee_factor` (0.8); the amount is shrunk to fit the budget and the 24 h cap. No quote, no candidate. |
+| Rebalance execution | `execute` pays an invoice of its own with lnd's `SendPaymentV2` (outgoing channel, last hop, fee limit, self-payment). Absolute limits, checked again on approval with live data: fee ceiling, amount, 24 h spend, budget, source keeps ≥ 50 % and target stays ≤ 50 %, both channels active / enabled / not critical. Guide limits (colour on Telegram): cost rate = (quote + source fee) ÷ target fee (`rebalance_cost_guide_pct`), days of stock after the refill (`rebalance_stock_guide_days`). The worst case is reserved in `liquidity_costs` before paying and replaced by the actual cost; a payment without a result after 5 min stays reserved until `collect` sees one. Predictions must be about sales (`fwd_out_sat`, `fee_earned_sat`). Needs `rebalance.macaroon` (`deploy/docker/rebalance.perms`). |
 | Loop candidates | Loop Out for local ≥ 80 % channels with inbound flow; Loop In (last hop = that peer) for local ≤ 20 % when no rebalance source exists. Costs from the newest quotes (`execute quotes`, every 6 h), stored as the worst case the executor enforces: swap fee + 3 × miner fee + routing caps. The executor re-quotes before each swap and refuses if the worst case exceeds `max_cost_sat`. |
 | Close candidates | Danger channels idle ≥ `close_idle_days` (or peer uptime < 80 % and idle ≥ 30 d), never top-20 % channels. Cooperative only. |
 | Open candidates | Only when no channel is danger/critical, budget remains and on-chain fees ≤ `open_max_sat_per_vb`. Demand-driven: ≥ 5 insufficient-balance failures in 30 d on a reliable peer with payback ≤ `open_max_payback_days`. Up to 2 exploratory candidates from the daily graph summary (top nodes by capacity, ≥ 50 channels). |
@@ -218,6 +219,7 @@ sudo systemctl enable --now lnops-notify.service lnops-quotes.timer lnops-alert.
 - Nostr DM notifications (NIP-17 needs NIP-44 encryption and gift wrapping; use Telegram, e-mail or an ntfy webhook for now).
 - Exploratory open candidates use a simple capacity ranking, not centrality or route overlap.
 - `max_htlc` candidates (EXP-005) are not generated; `max_htlc_update` can still be proposed free-form in the weekly job.
-- Rebalance cost per run is reconciled from lnd payments every 15 min, so the 24 h rebalance cap can lag by one collector cycle.
+- lnd cannot restrict a macaroon to payments to ourselves: `rebalance.macaroon` can pay anyone. The code only pays invoices it has just created.
+- lnd is told the last hop's node, not the channel, so a target whose peer has several channels with us gets no rebalances.
 - The Loop worst-case model (3 × miner fee) is stricter than the loop CLI (250 × sweep fee); a swap may be refused during fee spikes. That is intended.
 - Not tested against a live node yet: run everything with `dry_run: true` and approvals first.

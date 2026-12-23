@@ -99,7 +99,7 @@ func seed(t *testing.T, dir string, now time.Time) string {
 		t.Fatal(err)
 	}
 	date := now.Format("2006-01-02")
-	res, err := s.Derive(now, date, ops.DefaultHealthThresholds(), ops.DefaultLimits(), false)
+	res, err := s.Derive(now, date, ops.DefaultHealthThresholds(), ops.DefaultLimits(), false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

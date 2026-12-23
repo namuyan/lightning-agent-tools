@@ -116,6 +116,16 @@ func checkPrediction(ve *ValidationError, pr *Prediction, typ, decision, targetC
 	if !ok {
 		ve.add("prediction.metric %q is unknown: use one of %s", pr.Metric, metricNames())
 	}
+	if typ == ActionRebalance && decision != DecisionSkip {
+		// The refill itself moves the balance, so a balance forecast would
+		// come true without anything being sold.
+		if (pr.Metric != "fwd_out_sat" && pr.Metric != "fee_earned_sat") || pr.Op != PredAtLeast || pr.Value <= 0 {
+			ve.add("a rebalance is judged by whether the refilled sats are sold: use prediction.metric fwd_out_sat or fee_earned_sat with op at_least and a value above 0")
+		}
+		if pr.ChanID != "" && targetChan != "" && pr.ChanID != targetChan {
+			ve.add("prediction.chan_id must be the refilled channel %s for a rebalance", targetChan)
+		}
+	}
 	if pr.Op != PredAtLeast && pr.Op != PredAtMost {
 		ve.add("prediction.op must be \"at_least\" or \"at_most\" (got %q)", pr.Op)
 	}

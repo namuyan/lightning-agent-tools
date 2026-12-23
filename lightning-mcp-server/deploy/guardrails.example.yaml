@@ -21,11 +21,18 @@ limits:
   min_change_interval_hours: 24 # per channel, any policy change
   fixed_margin_sat: 0           # TODO(§12): liquidity budget margin (added to 30d routing income)
 
-  # Circular rebalance: max cost per rebalance = target channel fee_ppm x factor (§6.2).
+  # Circular rebalance (IMPL 18). Absolute: ceiling = target channel fee_ppm x factor,
+  # amount, 24 h spend, monthly budget; after it the source keeps >= 50 % and the target
+  # stays <= 50 % (fixed); both channels active, enabled and not critical.
   rebalance_fee_factor: 0.8
   rebalance_min_amount_sat: 50000
   rebalance_max_amount_sat: 1000000
-  rebalance_daily_budget_sat: 2000   # TODO(§12)
+  rebalance_daily_budget_sat: 2000
+  # A candidate's ceiling = quote x this (at least 100 ppm, never above the factor above).
+  rebalance_quote_factor: 2
+  # Guide limits: colour on approval only (up to 1x green, 2x yellow, above red). 0 = off.
+  rebalance_cost_guide_pct: 50     # (quote + source fee) / target fee; red above 100 % = a loss even if sold
+  rebalance_stock_guide_days: 30   # target balance after the refill / average daily outflow (30 d)
 
   # Loop (costs are worst-case: swap fee + 3x miner fee + routing cap).
   loop_max_cost_ppm: 5000
@@ -71,13 +78,6 @@ max_base_fee_msat: 1000
 # (and later loop_out/loop_in) to auto_actions once costs are understood.
 auto_actions: [fee_update, inbound_fee_update, max_htlc_update, experiment_start, experiment_stop]
 approval_actions: [rebalance, loop_out, loop_in, open_channel, close_channel]
-
-# External rebalancer (no shell). Placeholders: {from} {to} {amount} {max_ppm} {max_fee_sat}
-# Its macaroon needs invoice + offchain write; give it only to the lnexec user.
-rebalance_cmd: []
-# rebalance_cmd: ["/opt/rebalance-lnd/rebalance.py", "--grpc", "localhost:10009",
-#   "--lnddir", "/opt/lnops/executor/rebalance-lnd", "-f", "{from}", "-t", "{to}",
-#   "-a", "{amount}", "--fee-ppm-limit", "{max_ppm}"]
 
 # Create the HALT file after this many lnd errors in one executor run.
 halt_after_errors: 3

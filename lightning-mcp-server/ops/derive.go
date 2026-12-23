@@ -34,9 +34,10 @@ func ChanHeight(chanID string) int64 {
 
 // Derive computes daily balance samples, channel metrics, health labels and
 // fee candidates for date. Candidates are generated once per date so that
-// their ids stay stable for the agent; pass force to regenerate.
+// their ids stay stable for the agent; pass force to regenerate. quote (may
+// be nil) prices circular rebalances.
 func (s *Store) Derive(now time.Time, date string, t HealthThresholds, l Limits,
-	force bool) (DeriveResult, error) {
+	force bool, quote RebalanceQuoter) (DeriveResult, error) {
 
 	res := DeriveResult{Date: date, Labels: map[string]int{}}
 	chans, err := s.LatestChannels()
@@ -94,6 +95,12 @@ func (s *Store) Derive(now time.Time, date string, t HealthThresholds, l Limits,
 	lin.LoopOut, _ = s.LatestLoopQuotes("out")
 	lin.LoopIn, _ = s.LatestLoopQuotes("in")
 	lin.Graph, _ = s.LatestGraphNodes()
+	lin.Quote, lin.Rebalances = quote, map[string]RebalanceRecord{}
+	for _, m := range metrics {
+		if r, err := s.RebalanceRecord(m.ChanID, now); err == nil {
+			lin.Rebalances[m.ChanID] = r
+		}
+	}
 	cands = append(cands, GenerateLiquidityCandidates(lin)...)
 	NumberCandidates(date, cands)
 	if err := s.ReplaceCandidates(date, cands); err != nil {

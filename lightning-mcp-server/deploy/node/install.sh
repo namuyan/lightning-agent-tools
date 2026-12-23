@@ -24,6 +24,7 @@ install -m 0755 "$here/lnopsctl" "$bin/lnopsctl"
 install -m 0755 "$here/creds-sync.sh" "$bin/creds-sync.sh"
 install -m 0755 "$here/loop-backup.sh" "$bin/loop-backup.sh"
 install -m 0644 "$here/../docker/executor.perms" "$bin/executor.perms"
+install -m 0644 "$here/../docker/rebalance.perms" "$bin/rebalance.perms"
 sudo ln -sf "$bin/lnopsctl" /usr/local/bin/lnopsctl
 echo "installed /usr/local/bin/lnopsctl -> $bin/lnopsctl"
 env_once() { # name

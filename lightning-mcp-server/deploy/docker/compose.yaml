@@ -70,6 +70,7 @@ services:
       LOOP_REST_URL: ${LOOP_REST_URL:-https://localhost:8081}
       LOOP_TLS_CERT: /loop/tls.cert
       LOOP_MACAROON: /loop/loop.macaroon
+      LNOPS_REBALANCE_MACAROON: /rebalance/rebalance.macaroon
       LNOPS_FORCE_DRY_RUN: ${LNOPS_FORCE_DRY_RUN:-1}
       LNOPS_FEEPOLICY_FORCE_DRY_RUN: ${LNOPS_FEEPOLICY_FORCE_DRY_RUN:-1}
       LNDG_URL: ${LNDG_URL:-}
@@ -85,6 +86,8 @@ services:
       - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
       - ${LNOPS_DIR:-/opt/lnops}/secrets/executor:/secrets:ro
       - ${LNOPS_DIR:-/opt/lnops}/secrets/loop:/loop:ro
+      # Can pay (circular rebalances). Only here and in notify.
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/rebalance:/rebalance:ro
 
   # Loop quotes and swap cost reconciliation every 6 hours.
   quotes:
@@ -168,6 +171,8 @@ services:
       - ${LNOPS_DIR:-/opt/lnops}/config:/opt/lnops/config:ro
       - ${LNOPS_DIR:-/opt/lnops}/secrets/executor:/secrets:ro
       - ${LNOPS_DIR:-/opt/lnops}/secrets/loop:/loop:ro
+      # Can pay (circular rebalances). Approving on Telegram pays from here.
+      - ${LNOPS_DIR:-/opt/lnops}/secrets/rebalance:/rebalance:ro
       - ${LNOPS_DIR:-/opt/lnops}/notify:/opt/lnops/notify
 
   # The agent's MCP server (stdio). Not started by `up`; the agent runner
