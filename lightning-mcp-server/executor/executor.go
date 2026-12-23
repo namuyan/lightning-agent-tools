@@ -101,6 +101,16 @@ func (e *Executor) notifyApproval(p ops.Proposal, reason string, risk ops.Risk) 
 	}
 }
 
+// notifyOwnRefused tells the owner that a proposal he wrote himself did not
+// reach the approval step. The agent sees its own rejections in the briefing.
+func (e *Executor) notifyOwnRefused(p ops.Proposal, reason string) {
+	if p.Source != "human" {
+		return
+	}
+	e.notify("warning", "あなたの提案は受け付けられませんでした: "+p.ID,
+		"承認待ちには入っていません。直してもう一度出してください。\n理由: "+reason)
+}
+
 // notifyFeePolicyApproval is notifyApproval for fee policy proposals.
 func (e *Executor) notifyFeePolicyApproval(p ops.Proposal, pol ops.FeePolicy, sims []ops.FeeSim, risk ops.Risk, reason string) {
 	if e.Flags == nil {
@@ -182,7 +192,8 @@ func (e *Executor) context(ctx context.Context, p ops.Proposal) (EvalContext, er
 		return ec, nil
 	}
 	if p.Type == ops.ActionFeePolicyUpdate {
-		return ec, e.feePolicyContext(&ec)
+		err := e.feePolicyContext(ctx, &ec)
+		return ec, err
 	}
 	chanID := ChanOf(p)
 	var err error
@@ -271,6 +282,7 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 	ec, err := e.context(ctx, p)
 	if err != nil {
 		e.ledger(p, "error", "could not evaluate", err.Error(), 0, 0)
+		e.notifyOwnRefused(p, err.Error())
 		*execErrors++
 		return "error"
 	}
@@ -285,6 +297,7 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 		return "skipped"
 	case VerdictReject:
 		e.ledger(p, "rejected", d.Reason, describe(p), 0, 0)
+		e.notifyOwnRefused(p, d.Reason)
 		return "rejected"
 	case VerdictApproval:
 		path := filepath.Join(e.ApprovalsDir, "pending", p.ID+".json")

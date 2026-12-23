@@ -68,6 +68,7 @@ func (n *LndNode) CurrentPolicy(ctx context.Context, chanID string) (CurrentPoli
 		InboundBaseFeeMsat: int64(pol.InboundFeeBaseMsat),
 		MaxHTLCMsat:        int64(pol.MaxHtlcMsat),
 		TimeLockDelta:      int64(pol.TimeLockDelta),
+		Disabled:           pol.Disabled,
 	}, nil
 }
 

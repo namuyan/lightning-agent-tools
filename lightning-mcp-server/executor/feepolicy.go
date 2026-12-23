@@ -62,9 +62,24 @@ func (g Guardrails) evalFeePolicy(p ops.Proposal, ec EvalContext, risk *ops.Risk
 	return Decision{VerdictApproval, "fee policy changes always need the owner's approval"}, pol, sims
 }
 
+// feeChannels lists our open channels from lnd, so that a channel opened
+// minutes ago (not in ops.db until the next collect) can get an override.
+// Without lnd it falls back to ops.db.
+func (e *Executor) feeChannels(ctx context.Context) ([]ops.FeeChannel, error) {
+	if n, ok := e.Node.(FeeNode); ok {
+		chs, err := n.FeeChannels(ctx)
+		if err == nil {
+			ops.MarkFeeIgnores(chs, e.Store.FeeIgnores())
+			return chs, nil
+		}
+		e.logf("fee policy: list channels from lnd: %v (using ops.db)", err)
+	}
+	return e.Store.FeeChannels()
+}
+
 // feePolicyContext fills the evaluation context of a fee policy proposal.
-func (e *Executor) feePolicyContext(ec *EvalContext) error {
-	chs, err := e.Store.FeeChannels()
+func (e *Executor) feePolicyContext(ctx context.Context, ec *EvalContext) error {
+	chs, err := e.feeChannels(ctx)
 	if err != nil {
 		return err
 	}
@@ -131,7 +146,7 @@ func (n *LndNode) FeeChannels(ctx context.Context) ([]ops.FeeChannel, error) {
 		id := strconv.FormatUint(ch.ChanId, 10)
 		c := ops.FeeChannel{ChanID: id, CapacitySat: ch.Capacity, LocalSat: ch.LocalBalance, RemoteSat: ch.RemoteBalance}
 		if cp, err := n.CurrentPolicy(ctx, id); err == nil {
-			c.FeePPM = cp.FeePPM
+			c.FeePPM, c.Disabled = cp.FeePPM, cp.Disabled
 		}
 		out = append(out, c)
 	}
@@ -200,6 +215,30 @@ type FeePolicyRunner struct {
 	MaintenanceFile string
 }
 
+// applyDisabled sets the table's fee on the channels charge-lnd skipped
+// because our policy is disabled. lnd keeps them disabled; only the fee
+// changes.
+func (r *FeePolicyRunner) applyDisabled(ctx context.Context, sims []ops.FeeSim, disabled map[string]bool) error {
+	var errs []string
+	for _, s := range sims {
+		if !disabled[s.ChanID] || !s.Change {
+			continue
+		}
+		cur, err := r.E.Node.CurrentPolicy(ctx, s.ChanID)
+		if err == nil {
+			err = r.E.Node.ApplyPolicy(ctx, cur, ops.Proposal{Type: ops.ActionFeeUpdate, Target: ops.Target{ChanID: s.ChanID},
+				Action: map[string]any{"fee_ppm": s.FeeNew, "base_fee_msat": int64(0)}})
+		}
+		if err != nil {
+			errs = append(errs, s.ChanID+": "+err.Error())
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
 // Run performs one run and records it (ledger, state, notification).
 func (r *FeePolicyRunner) Run(ctx context.Context) (ops.FeePolicyRun, error) {
 	e := r.E
@@ -245,6 +284,18 @@ func (r *FeePolicyRunner) Run(ctx context.Context) (ops.FeePolicyRun, error) {
 	}
 	ignore := ops.MarkFeeIgnores(before, e.Store.FeeIgnores())
 	sims := rec.Policy.Simulate(before)
+	// lnd disables our side of a channel when its peer's connection keeps
+	// dropping, also while the peer is back. charge-lnd would try to enable
+	// it, is not allowed to (our macaroon has no UpdateChanStatus) and dies,
+	// leaving the remaining channels untouched. It must skip those channels;
+	// their fee is set below.
+	disabled := map[string]bool{}
+	for _, c := range before {
+		if c.Disabled && !c.Ignore {
+			disabled[c.ChanID] = true
+			ignore = append(ignore, c.ChanID)
+		}
+	}
 
 	f, err := os.CreateTemp("", "charge-*.config")
 	if err != nil {
@@ -270,6 +321,13 @@ func (r *FeePolicyRunner) Run(ctx context.Context) (ops.FeePolicyRun, error) {
 		run.Error = fmt.Sprintf("charge-lnd failed: %v: %s", err, tail(out))
 		e.notify("warning", "charge-lnd の実行に失敗しました", run.Error)
 		// Some channels may have been updated before the failure: record them.
+	}
+
+	if !e.G.FeeDryRun() {
+		if err := r.applyDisabled(ctx, sims, disabled); err != nil {
+			run.Error = strings.TrimPrefix(run.Error+"; "+err.Error(), "; ")
+			e.notify("warning", "無効になっているチャネルの手数料を変えられませんでした", err.Error())
+		}
 	}
 
 	band := map[string]string{}

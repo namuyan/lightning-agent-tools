@@ -191,6 +191,7 @@ type FeeChannel struct {
 	LocalSat    int64  `json:"local_sat"`
 	RemoteSat   int64  `json:"remote_sat"`
 	FeePPM      int64  `json:"fee_ppm"`
+	Disabled    bool   `json:"disabled,omitempty"`    // our policy is disabled in the graph
 	Ignore      bool   `json:"ignore,omitempty"`      // charge-lnd must not touch it
 	IgnoreNote  string `json:"ignore_note,omitempty"` // why (A/B group A, fee_ppm experiment)
 }

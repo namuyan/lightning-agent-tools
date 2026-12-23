@@ -13,14 +13,37 @@ import (
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops/mcptools"
 )
 
-type fakeFeeNode struct{ fees map[string]int64 }
+type fakeFeeNode struct {
+	fees     map[string]int64
+	disabled string // chan id whose policy is disabled in the graph
+	extra    string // a channel ops.db does not know yet
+}
 
 func (f *fakeFeeNode) FeeChannels(context.Context) ([]ops.FeeChannel, error) {
-	return []ops.FeeChannel{
+	out := []ops.FeeChannel{
 		{ChanID: heavy, CapacitySat: 1_000_000, LocalSat: 900_000, RemoteSat: 100_000, FeePPM: f.fees[heavy]},
 		{ChanID: ok1, CapacitySat: 1_000_000, LocalSat: 500_000, RemoteSat: 500_000, FeePPM: f.fees[ok1]},
 		{ChanID: ok2, CapacitySat: 1_000_000, LocalSat: 50_000, RemoteSat: 950_000, FeePPM: f.fees[ok2]},
-	}, nil
+	}
+	if f.extra != "" {
+		out = append(out, ops.FeeChannel{ChanID: f.extra, CapacitySat: 1_000_000, LocalSat: 990_000, RemoteSat: 1, FeePPM: 200})
+	}
+	for i := range out {
+		out[i].Disabled = out[i].ChanID == f.disabled
+	}
+	return out, nil
+}
+
+// lndLike is an executor.Node that also lists channels, like LndNode.
+type lndLike struct{ *fakeFeeNode }
+
+func (n lndLike) CurrentPolicy(_ context.Context, id string) (executor.CurrentPolicy, error) {
+	return executor.CurrentPolicy{Known: true, ChannelPoint: id, FeePPM: n.fees[id]}, nil
+}
+
+func (n lndLike) ApplyPolicy(_ context.Context, cur executor.CurrentPolicy, p ops.Proposal) error {
+	n.fees[cur.ChannelPoint] = p.Action["fee_ppm"].(int64)
+	return nil
 }
 
 func (f *fakeFeeNode) Synced(context.Context) (bool, error) { return true, nil }
@@ -202,10 +225,62 @@ func TestFeePolicyEndToEnd(t *testing.T) {
 		t.Fatal("charge-lnd change must be in the ledger")
 	}
 
+	// A disabled channel is hidden from charge-lnd (it would die on it) and
+	// still gets its fee.
+	node.disabled, node.fees[ok1], charge.set = ok1, 5000, nil
+	ex.Node = lndLike{node}
+	run, err = runner.Run(ctx)
+	if err != nil || run.Error != "" || len(run.Changes) != 1 || run.Changes[0].ChanID != ok1 || run.Changes[0].FeeNew != 1000 {
+		t.Fatalf("disabled channel: %+v %v", run, err)
+	}
+	if !strings.Contains(charge.config, "[lnops-ignore]\nchan.id = "+ok1+"\n") {
+		t.Fatalf("charge-lnd must skip the disabled channel: %s", charge.config)
+	}
+
+	// The owner's table with an override for a channel opened minutes ago:
+	// refused (and the owner told) without lnd, accepted when lnd lists it.
+	const fresh = "1078915576029642753"
+	raw := []byte(`{"bands":[],"default":{"fee_ppm":500},"min_fee_ppm_delta":100,"overrides":[{"chan_id":"` + fresh + `","fee_ppm":300}]}`)
+	rec, _, err := ops.LoadFeePolicy(ex.FeePolicyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	submit := func(id string) executor.Report {
+		p, err := executor.NewHumanFeePolicyProposal(raw, id, rec.SHA, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.SubmitProposal(p); err != nil {
+			t.Fatal(err)
+		}
+		rep, _ := ex.RunOnce(ctx)
+		return rep
+	}
+	ex.Node = &fakeNode{}
+	if rep := submit("own-1"); rep.Verdicts["rejected"] != 1 {
+		t.Fatalf("unknown channel: %+v", rep)
+	}
+	flags, _ = filepath.Glob(filepath.Join(dir, "state", "flags", "*.json"))
+	told := false
+	for _, f := range flags {
+		var fl ops.Flag
+		if ops.ReadJSON(f, &fl) == nil && strings.Contains(fl.Subject, "own-1") && strings.Contains(fl.Details, fresh) {
+			told = true
+		}
+	}
+	if !told {
+		t.Fatal("the owner must be told that his proposal was refused")
+	}
+	node.extra = fresh
+	ex.Node = lndLike{node}
+	if rep := submit("own-2"); rep.Verdicts["pending_approval"] != 1 {
+		t.Fatalf("a channel lnd lists must be accepted: %+v", rep)
+	}
+
 	// HALT stops the runs.
 	ex.HaltFile = filepath.Join(dir, "HALT")
 	_ = os.WriteFile(ex.HaltFile, []byte("x"), 0o600)
-	if run, _ := runner.Run(ctx); run.Skipped == "" || charge.runs != 1 {
+	if run, _ := runner.Run(ctx); run.Skipped == "" || charge.runs != 2 {
 		t.Fatalf("HALT must skip: %+v runs=%d", run, charge.runs)
 	}
 }

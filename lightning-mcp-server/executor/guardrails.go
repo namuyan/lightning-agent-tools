@@ -77,6 +77,7 @@ type CurrentPolicy struct {
 	InboundBaseFeeMsat int64
 	MaxHTLCMsat        int64
 	TimeLockDelta      int64
+	Disabled           bool
 }
 
 // Verdict is the result of evaluating one proposal.
