@@ -378,7 +378,11 @@ func (s *Store) LatestHealth() (string, map[string]HealthRow, error) {
 func (s *Store) Candidates(date, kind string) (string, []Candidate, error) {
 	if date == "" {
 		var d sql.NullString
-		if err := s.DB.QueryRow(`SELECT MAX(date) FROM candidates`).Scan(&d); err != nil {
+		// The last day that was calculated, not the last day that had
+		// candidates: a day with none leaves no row here, and older
+		// candidates must not pass as current.
+		if err := s.DB.QueryRow(`SELECT COALESCE((SELECT MAX(date) FROM channel_health),
+			(SELECT MAX(date) FROM candidates))`).Scan(&d); err != nil {
 			return "", nil, err
 		}
 		if !d.Valid {

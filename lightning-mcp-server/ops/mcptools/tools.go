@@ -508,7 +508,7 @@ func (s *Service) handleCandidates(ctx context.Context, req *mcp.CallToolRequest
 		case "loop":
 			out["note"] = "no loop candidates (needs loop quotes from the executor, an unbalanced channel and budget)"
 		case "rebalance":
-			out["note"] = "no rebalance candidates (needs a source channel, cost below the target's fee x 0.8, and budget)"
+			out["note"] = "no rebalance candidates on this date; this is normal (needs a channel at or below 20 % on our side for 7 days that still sells, a source at or above 60 %, a route cheaper than 0.8 x the target's fee, and budget)"
 		case "open":
 			out["note"] = "no open candidates (needs no danger/critical channels, budget, low on-chain fees and demand evidence)"
 		}
