@@ -70,7 +70,7 @@ func (c *Collector) planned() bool {
 }
 
 // Jobs lists the job names accepted by RunJob.
-var Jobs = []string{"node", "channels", "htlcs", "policies", "closed", "forwards", "fees", "payments", "graph", "derive", "agent"}
+var Jobs = []string{"node", "channels", "htlcs", "policies", "disabled", "closed", "forwards", "fees", "payments", "graph", "derive", "agent"}
 
 // RunJob runs one job by name.
 func (c *Collector) RunJob(ctx context.Context, name string, force bool) error {
@@ -83,6 +83,8 @@ func (c *Collector) RunJob(ctx context.Context, name string, force bool) error {
 		return c.HTLCs(ctx)
 	case "policies":
 		return c.Policies(ctx)
+	case "disabled":
+		return c.Disabled(ctx)
 	case "closed":
 		return c.Closed(ctx)
 	case "forwards":
@@ -119,6 +121,7 @@ func (c *Collector) Run(ctx context.Context) error {
 		{"channels", 15 * time.Minute, start},
 		{"forwards", 15 * time.Minute, start},
 		{"policies", time.Hour, start},
+		{"disabled", 10 * time.Minute, start},
 		{"closed", time.Hour, start},
 		{"fees", time.Hour, start},
 		{"payments", 15 * time.Minute, start},

@@ -252,7 +252,7 @@ func (in DiaryFactsInput) channels() (DiarySection, map[string]string) {
 			s.Lines = append(s.Lines, fmt.Sprintf("  - 最後のフォワード: 出 %s・入 %s", daysAgoJA(h.Metrics.DaysSinceFwdOut), daysAgoJA(h.Metrics.DaysSinceFwdIn)))
 		}
 		for _, l := range in.Store.ownerActions(c.ChanID, in.Now.Add(-7*24*time.Hour).Unix(), now) {
-			s.Lines = append(s.Lines, "  - オーナーの操作（7日以内）: "+in.stamp(l.TS)+" "+liquidityJA(l.Kind)+" "+fmtSat(l.AmountSat)+" sat")
+			s.Lines = append(s.Lines, "  - オーナーの操作（7日以内）: "+in.stamp(l.TS)+" "+liquidityJA(l.Kind)+" "+fmtSat(l.AmountSat)+" sat"+l.Detail)
 		}
 		if fee, ok := in.Store.localFeeAt(c.ChanID, now); ok {
 			l := fmt.Sprintf("  - 手数料: %s ppm", fmtSat(fee))
@@ -604,8 +604,11 @@ func liquidityJA(kind string) string {
 
 // ownerActions returns the owner's liquidity actions on a channel.
 func (s *Store) ownerActions(chanID string, from, to int64) []LiquidityCost {
-	rows, err := s.DB.Query(`SELECT ts, kind, amount_sat FROM liquidity_costs
-		WHERE origin=? AND chan_id=? AND ts>? AND ts<=? ORDER BY ts`, OriginOwner, chanID, from, to)
+	rows, err := s.DB.Query(`SELECT ts, kind, amount_sat,
+			CASE WHEN kind<>'rebalance' THEN '' WHEN chan_id=? THEN '（送り先）' ELSE '（送り元）' END
+		FROM liquidity_costs WHERE origin=? AND ts>? AND ts<=?
+			AND (chan_id=? OR (kind='rebalance' AND detail LIKE ?)) ORDER BY ts`,
+		chanID, OriginOwner, from, to, chanID, "from="+chanID+" %")
 	if err != nil {
 		return nil
 	}
@@ -613,7 +616,7 @@ func (s *Store) ownerActions(chanID string, from, to int64) []LiquidityCost {
 	var out []LiquidityCost
 	for rows.Next() {
 		var l LiquidityCost
-		if rows.Scan(&l.TS, &l.Kind, &l.AmountSat) == nil {
+		if rows.Scan(&l.TS, &l.Kind, &l.AmountSat, &l.Detail) == nil {
 			out = append(out, l)
 		}
 	}
@@ -686,7 +689,9 @@ func (s *Store) failedOutJA(chanID string, from, to int64) string {
 		}
 		total += n
 		label := map[string]string{"DOWNSTREAM_FAIL": "相手の先で失敗", "INSUFFICIENT_BALANCE": "⚠ こちらの残高不足",
-			"FEE_INSUFFICIENT": "手数料が古い", "NO_DETAIL": "理由なし"}[reason]
+			"FEE_INSUFFICIENT": "手数料が足りない（変更前の値で送られた可能性）",
+			"CHANNEL_DISABLED": "⚠ こちらが無効", "UNKNOWN_NEXT_PEER": "相手が切断中",
+			"TEMPORARY_CHANNEL_FAILURE": "一時的に送れない", "NO_DETAIL": "理由の記録なし"}[reason]
 		if label == "" {
 			label = MDEscape(reason)
 		}

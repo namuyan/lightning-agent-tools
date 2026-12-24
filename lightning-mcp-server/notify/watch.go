@@ -134,7 +134,7 @@ func messageFromFile(kind, path string) (Message, error) {
 		}
 		sev := "warning"
 		switch a.Kind {
-		case "node_down", "stuck_htlc", "critical_channel", "remote_close":
+		case "node_down", "stuck_htlc", "critical_channel", "remote_close", "channel_disabled":
 			sev = "critical"
 		}
 		body := a.Message

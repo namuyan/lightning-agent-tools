@@ -82,7 +82,7 @@ func (c *Collector) streamOnce(ctx context.Context) error {
 			if lf == nil {
 				continue
 			}
-			f.Reason = lf.FailureDetail.String()
+			f.Reason = linkFailReason(lf)
 			if lf.Info != nil {
 				f.AmountSat = int64(lf.Info.OutgoingAmtMsat / 1000)
 			}
@@ -101,6 +101,16 @@ func (c *Collector) streamOnce(ctx context.Context) error {
 			c.logf("store failed htlc: %v", err)
 		}
 	}
+}
+
+// linkFailReason is lnd's failure detail, or, when it gives none, the failure
+// code sent back to the sender (for example FEE_INSUFFICIENT right after we
+// raised a fee).
+func linkFailReason(lf *routerrpc.LinkFailEvent) string {
+	if lf.FailureDetail == routerrpc.FailureDetail_NO_DETAIL && lf.WireFailure != lnrpc.Failure_RESERVED {
+		return lf.WireFailure.String()
+	}
+	return lf.FailureDetail.String()
 }
 
 type htlcKey struct{ chanID, htlcID uint64 }
