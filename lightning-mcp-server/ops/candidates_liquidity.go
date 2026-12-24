@@ -76,7 +76,7 @@ func eligible(m ChannelMetrics, h HealthResult) bool {
 }
 
 func needsLiquidity(m ChannelMetrics, h HealthResult) bool {
-	return (h.Label == HealthWatch || h.Label == HealthDanger) && m.DaysOutsideMild >= 7
+	return (h.Label == HealthWatch || h.Label == HealthDanger) && m.DaysOutsideMild >= liquidityDays
 }
 
 // nearestQuote returns the quote whose amount is closest to amt.
@@ -147,10 +147,10 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 	// ---------------------------------------------------------- rebalance
 	for _, m := range ms {
 		h := in.Health[m.ChanID]
-		if !eligible(m, h) || !needsLiquidity(m, h) || m.LocalRatio() > 0.2 {
+		if !eligible(m, h) || !needsLiquidity(m, h) || m.LocalRatio() > liquidityLowRatio {
 			continue
 		}
-		if m.Flow30dOutSat == 0 && m.FailedInsufficient30d == 0 {
+		if !earnsOut(m) {
 			continue // idle: refilling it would be wasted money
 		}
 		ceiling := l.RebalanceMaxPPM(m.FeePPM)
@@ -229,7 +229,7 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 		}
 		ratio := m.LocalRatio()
 		switch {
-		case ratio >= 0.8 && t.OutMinSat > 0 && m.Flow30dInSat > 0:
+		case ratio >= liquidityHighRatio && t.OutMinSat > 0 && m.Flow30dInSat > 0:
 			amt := floorTo(min64(m.LocalSat-m.CapacitySat/2, t.OutMaxSat, l.LoopMaxAmountSat), 10_000)
 			if amt < t.OutMinSat {
 				continue
@@ -256,7 +256,7 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 					amt, est, ppm, ratio, float64(m.LocalSat-amt)/float64(m.CapacitySat)),
 				Health: h.Label,
 			})
-		case ratio <= 0.2 && t.InMinSat > 0 && !rebalanced[m.ChanID] &&
+		case ratio <= liquidityLowRatio && t.InMinSat > 0 && !rebalanced[m.ChanID] &&
 			(m.Flow30dOutSat > 0 || m.FailedInsufficient30d > 0):
 			amt := floorTo(min64(m.CapacitySat/2-m.LocalSat, t.InMaxSat, l.LoopMaxAmountSat), 10_000)
 			if in.Onchain.Known {

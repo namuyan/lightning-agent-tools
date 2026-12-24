@@ -197,7 +197,9 @@ func (in DiaryFactsInput) channels() (DiarySection, map[string]string) {
 	if err != nil {
 		return unreadable(title, err), names
 	}
-	_, health, _ := in.Store.LatestHealth()
+	date, health, _ := in.Store.LatestHealth()
+	_, cands, _ := in.Store.Candidates(date, "")
+	paid := liquidityCandidates(cands)
 	since, now := in.Since.Unix(), in.Now.Unix()
 	s := DiarySection{Title: title}
 	for _, c := range chans {
@@ -250,6 +252,8 @@ func (in DiaryFactsInput) channels() (DiarySection, map[string]string) {
 		}
 		if scored {
 			s.Lines = append(s.Lines, fmt.Sprintf("  - 最後のフォワード: 出 %s・入 %s", daysAgoJA(h.Metrics.DaysSinceFwdOut), daysAgoJA(h.Metrics.DaysSinceFwdIn)))
+			ja, _ := Standby(h.Metrics, h.Result.Label, paid[c.ChanID])
+			s.Lines = append(s.Lines, "  - 残高の調整: "+ja)
 		}
 		for _, l := range in.Store.ownerActions(c.ChanID, in.Now.Add(-7*24*time.Hour).Unix(), now) {
 			s.Lines = append(s.Lines, "  - オーナーの操作（7日以内）: "+in.stamp(l.TS)+" "+liquidityJA(l.Kind)+" "+fmtSat(l.AmountSat)+" sat"+l.Detail)

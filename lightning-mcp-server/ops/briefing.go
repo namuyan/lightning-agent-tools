@@ -250,7 +250,8 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 			t := TodoItem{Kind: "recover", ChanID: id, Label: string(h.Result.Label),
 				CandidateIDs: candByChan[id]}
 			if len(t.CandidateIDs) == 0 {
-				t.Note = noCandidate
+				_, why := Standby(h.Metrics, h.Result.Label, 0)
+				t.Note = noCandidate + ". Why nothing now: " + why
 			}
 			add(t)
 		}
