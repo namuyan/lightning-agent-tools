@@ -105,7 +105,7 @@ func diaryKeyboard(dates []string, date string) any {
 // under the last one. If Telegram refuses the HTML, the text is sent plain.
 func (w *Watcher) sendMarkdown(ctx context.Context, md string, markup any) {
 	msgs := splitMessages(markdownLines(md))
-	for i, m := range msgs {
+	for i, m := range addPages(msgs) {
 		p := map[string]any{"chat_id": w.N.C.Telegram.ChatID, "text": m, "parse_mode": "HTML",
 			"disable_web_page_preview": true}
 		if i == len(msgs)-1 && markup != nil {
@@ -123,6 +123,20 @@ func (w *Watcher) sendMarkdown(ctx context.Context, md string, markup any) {
 			return
 		}
 	}
+}
+
+// addPages marks the parts of a text that needs several messages, above and
+// below, so that a part read on its own shows what is missing.
+func addPages(msgs []string) []string {
+	if len(msgs) < 2 {
+		return msgs
+	}
+	out := make([]string, len(msgs))
+	for i, m := range msgs {
+		p := fmt.Sprintf("[page %d of %d]", i+1, len(msgs))
+		out[i] = p + "\n" + m + "\n" + p
+	}
+	return out
 }
 
 const (

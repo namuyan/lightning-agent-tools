@@ -10,13 +10,27 @@ import (
 // TodoItem is one step for the agent, in the order it should be done.
 type TodoItem struct {
 	Step         int      `json:"step"`
-	Kind         string   `json:"kind"` // flag_human | recover | experiment_check | experiment_stop | experiment_conclude | postmortem | prediction_review | playbook_review | weekly_report | describe_alert
+	Kind         string   `json:"kind"` // flag_human | recover | experiment_check | experiment_stop | experiment_conclude | postmortem | challenge | prediction_review | playbook_review | weekly_report | describe_alert
 	ChanID       string   `json:"chan_id,omitempty"`
 	Label        string   `json:"label,omitempty"`
 	CandidateIDs []string `json:"candidate_ids,omitempty"`
 	ExpID        string   `json:"exp_id,omitempty"`
 	Path         string   `json:"path,omitempty"`
 	Note         string   `json:"note,omitempty"`
+	Facts        any      `json:"facts,omitempty"`
+}
+
+// TodoChallenge is the weekly challenge slot (challenge.go).
+const TodoChallenge = "challenge"
+
+// HasTodo reports whether the briefing asks for a kind of item.
+func (b *Briefing) HasTodo(kind string) bool {
+	for _, t := range b.Todo {
+		if t.Kind == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // Briefing is the single payload returned by ops_get_briefing
@@ -24,6 +38,7 @@ type TodoItem struct {
 type Briefing struct {
 	RunID             string         `json:"run_id"`
 	Job               string         `json:"job"`
+	Chat              bool           `json:"chat,omitempty"`
 	Halt              bool           `json:"halt"`
 	Now               string         `json:"now"`
 	Node              NodeStatus     `json:"node"`
@@ -60,6 +75,11 @@ type BriefingInput struct {
 	Now    time.Time
 	Limits Limits
 	Halt   bool
+	// DryRun: guardrails.yaml has dry_run: true, so proposals are only
+	// recorded. The weekly challenge item exists only then.
+	DryRun bool
+	// Chat: the owner asked for this run in a chat; it is not the schedule.
+	Chat bool
 	// InstructionsPath is the deployed AGENT.md (optional).
 	InstructionsPath string
 }
@@ -109,6 +129,7 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 	b := &Briefing{
 		RunID:             NewRunID(in.Job, now),
 		Job:               string(in.Job),
+		Chat:              in.Chat,
 		Halt:              in.Halt,
 		Now:               now.Format(time.RFC3339),
 		HealthSummary:     map[string]int{"healthy": 0, "watch": 0, "danger": 0, "critical": 0},
@@ -292,9 +313,24 @@ func BuildBriefing(in BriefingInput) (*Briefing, error) {
 				Note: "open/close candidates always go to the human: accept only with payback days and budget impact in the rationale, otherwise skip"})
 		}
 		add(TodoItem{Kind: "fee_policy_review",
-			Note: "call ops_get_fee_policy: see which band each channel is in, what charge-lnd changed (last_run) and how flows and your predictions went this week. Propose one fee_policy_update only if the data supports a change; keep changes small"})
+			Note: "call ops_get_fee_policy: see which band each channel is in, what charge-lnd changed (last_run) and how flows and your predictions went this week. Propose one fee_policy_update only if the data supports a change; keep changes small. One table proposal per run at most, together with the challenge item"})
+		if in.DryRun && !in.Chat && !in.Halt && !b.Node.DataStale {
+			facts, err := in.Store.ChallengeFacts(in.Limits, now)
+			if err != nil {
+				b.Warnings = append(b.Warnings, "challenge facts unavailable: "+err.Error())
+			}
+			t := TodoItem{Kind: TodoChallenge, Note: challengeNote(facts)}
+			if facts != nil {
+				t.Facts = facts
+			}
+			add(t)
+		}
+		lesson := ""
+		if b.Predictions != nil && b.Predictions.Challenge != nil && len(b.Predictions.Challenge.RecentGraded) > 0 {
+			lesson = ". Then predictions.challenge.recent_graded (not part of the scorecard, never a playbook rule about your accuracy): for each, write one sentence on the gap between forecast and result and what it teaches about the node"
+		}
 		add(TodoItem{Kind: "prediction_review",
-			Note: "read briefing.predictions: copy scorecard_30d overall and every note into the weekly report, and for each missed prediction in recent_graded write one sentence on what you misjudged"})
+			Note: "read briefing.predictions: copy scorecard_30d overall and every note into the weekly report, and for each missed prediction in recent_graded write one sentence on what you misjudged" + lesson})
 		add(TodoItem{Kind: "playbook_review", Path: "playbook.md",
 			Note: "update rules only from concluded experiments; never raise to high from one experiment"})
 		add(TodoItem{Kind: "weekly_report", Path: WeeklyReportPath(now)})

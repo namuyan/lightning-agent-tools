@@ -141,7 +141,7 @@ func checkPrediction(ve *ValidationError, pr *Prediction, typ, decision, targetC
 				ve.add("prediction.value %v is out of range for %s (at least %v %s)", pr.Value, m.Name, m.Min, m.Unit)
 			}
 		}
-		if pr.Op == PredAtMost && pr.Value == m.Min && m.Kind == "window" {
+		if pr.Op == PredAtMost && pr.Value == m.Min && m.Kind == "window" && decision != DecisionSkip {
 			ve.add("prediction \"%s at_most 0\" predicts nothing will happen; if that is the point, use decision skip with this prediction", m.Name)
 		}
 	}
@@ -190,6 +190,16 @@ type PredictionRow struct {
 	Baseline   *float64 `json:"baseline,omitempty"`
 	Actual     *float64 `json:"actual,omitempty"`
 	Note       string   `json:"note,omitempty"`
+	Kind       string   `json:"kind,omitempty"` // PredIfDone | PredIfNothing
+	Challenge  bool     `json:"challenge,omitempty"`
+}
+
+// rowID is the key of the row in the predictions table.
+func (r PredictionRow) rowID() string {
+	if r.Kind == PredIfNothing {
+		return r.ProposalID + nothingSuffix
+	}
+	return r.ProposalID
 }
 
 func (r PredictionRow) prediction() Prediction {
@@ -207,13 +217,14 @@ func (r PredictionRow) Statement() string {
 }
 
 const predictionCols = `proposal_id, type, decision, chan_id, metric, op, value, by_days,
-	confidence, status, created_ts, start_ts, due_ts, baseline, actual, note`
+	confidence, status, created_ts, start_ts, due_ts, baseline, actual, note, kind, challenge`
 
 func scanPrediction(sc interface{ Scan(...any) error }) (PredictionRow, error) {
 	var r PredictionRow
 	var base, act sql.NullFloat64
 	err := sc.Scan(&r.ProposalID, &r.Type, &r.Decision, &r.ChanID, &r.Metric, &r.Op, &r.Value,
-		&r.ByDays, &r.Confidence, &r.Status, &r.CreatedTS, &r.StartTS, &r.DueTS, &base, &act, &r.Note)
+		&r.ByDays, &r.Confidence, &r.Status, &r.CreatedTS, &r.StartTS, &r.DueTS, &base, &act, &r.Note, &r.Kind, &r.Challenge)
+	r.ProposalID = strings.TrimSuffix(r.ProposalID, nothingSuffix)
 	if err != nil {
 		return r, err
 	}
@@ -248,28 +259,47 @@ func predictionState(verdict string) string {
 	return PredVoid
 }
 
-// TrackPrediction records or advances the prediction of a proposal after
-// the executor wrote a ledger verdict. The baseline is taken when the
-// prediction opens (the proposal took effect). Predictions that are already
-// open or graded are not changed.
+// TrackPrediction records or advances the predictions of a proposal after
+// the executor wrote a ledger verdict. The baseline is taken when a
+// prediction opens. Predictions that are already open or graded are not
+// changed, with one exception: "if nothing is done" is voided when the
+// proposal takes effect.
 func (s *Store) TrackPrediction(p Proposal, verdict string, ts int64) error {
-	if p.Prediction == nil {
-		return nil
+	if p.Prediction != nil {
+		if err := s.track(p, *p.Prediction, PredIfDone, predictionState(verdict), "not applied: "+verdict, ts); err != nil {
+			return err
+		}
 	}
-	pr := *p.Prediction
+	if p.PredictionIfNothing != nil {
+		// Nothing is done as long as the proposal does not take effect, so
+		// this one runs from the first verdict (minutes after submitting),
+		// also while the owner has not decided yet.
+		state, note := PredOpen, ""
+		if verdict == "executed" {
+			state, note = PredVoid, "the proposal took effect: the prediction \"if done\" counts"
+		}
+		return s.track(p, *p.PredictionIfNothing, PredIfNothing, state, note, ts)
+	}
+	return nil
+}
+
+func (s *Store) track(p Proposal, pr Prediction, kind, state, note string, ts int64) error {
 	if pr.ChanID == "" {
 		pr.ChanID = p.Target.ChanID
 	}
-	state := predictionState(verdict)
+	id := p.ID
+	if kind == PredIfNothing {
+		id += nothingSuffix
+	}
 	var cur string
-	err := s.DB.QueryRow(`SELECT status FROM predictions WHERE proposal_id=?`, p.ID).Scan(&cur)
+	err := s.DB.QueryRow(`SELECT status FROM predictions WHERE proposal_id=?`, id).Scan(&cur)
 	switch {
 	case err == sql.ErrNoRows:
 		_, err = s.DB.Exec(`INSERT INTO predictions(proposal_id, type, decision, chan_id, metric, op,
-			value, by_days, confidence, status, created_ts, start_ts, due_ts, note)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,'')`,
-			p.ID, p.Type, p.Decision, pr.ChanID, pr.Metric, pr.Op, pr.Value, pr.ByDays,
-			pr.Confidence, PredPending, ts)
+			value, by_days, confidence, status, created_ts, start_ts, due_ts, note, kind, challenge)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,'',?,?)`,
+			id, p.Type, p.Decision, pr.ChanID, pr.Metric, pr.Op, pr.Value, pr.ByDays,
+			pr.Confidence, PredPending, ts, kind, p.Challenge)
 		if err != nil {
 			return err
 		}
@@ -277,13 +307,12 @@ func (s *Store) TrackPrediction(p Proposal, verdict string, ts int64) error {
 	case err != nil:
 		return err
 	}
-	if cur != PredPending || state == PredPending {
-		return nil
-	}
-	if state == PredVoid {
-		_, err = s.DB.Exec(`UPDATE predictions SET status=?, note=? WHERE proposal_id=?`,
-			PredVoid, "not applied: "+verdict, p.ID)
+	if state == PredVoid && (cur == PredPending || (cur == PredOpen && kind == PredIfNothing)) {
+		_, err = s.DB.Exec(`UPDATE predictions SET status=?, note=? WHERE proposal_id=?`, PredVoid, note, id)
 		return err
+	}
+	if cur != PredPending || state != PredOpen {
+		return nil
 	}
 	due := ts + int64(pr.ByDays)*86400
 	var base sql.NullFloat64
@@ -297,7 +326,7 @@ func (s *Store) TrackPrediction(p Proposal, verdict string, ts int64) error {
 		}
 	}
 	_, err = s.DB.Exec(`UPDATE predictions SET status=?, start_ts=?, due_ts=?, baseline=? WHERE proposal_id=?`,
-		PredOpen, ts, due, base, p.ID)
+		PredOpen, ts, due, base, id)
 	return err
 }
 
@@ -397,7 +426,7 @@ func (s *Store) GradePredictions(now time.Time) (int, error) {
 			note = "no channel data at the due time (closed or collector down)"
 		}
 		if _, err := s.DB.Exec(`UPDATE predictions SET status=?, actual=?, graded_ts=?, note=? WHERE proposal_id=?`,
-			status, actual, now.Unix(), note, r.ProposalID); err != nil {
+			status, actual, now.Unix(), note, r.rowID()); err != nil {
 			return n, err
 		}
 		n++
@@ -527,6 +556,8 @@ type PredictionSummary struct {
 	RecentGraded []map[string]any `json:"recent_graded"`
 	Open         []map[string]any `json:"open"`
 	Metrics      []MetricDef      `json:"metrics"`
+	// Challenge is the weekly challenge slot, kept out of the scorecards.
+	Challenge *ChallengeSummary `json:"challenge,omitempty"`
 }
 
 // PredictionBrief renders rows for the agent: one sentence plus the facts.
@@ -534,6 +565,13 @@ func PredictionBrief(r PredictionRow) map[string]any {
 	m := map[string]any{
 		"proposal": r.ProposalID, "chan_id": r.ChanID, "type": r.Type,
 		"prediction": r.Statement(), "status": r.Status,
+	}
+	if r.Challenge {
+		m["challenge"] = true
+		m["if"] = "done"
+		if r.Kind == PredIfNothing {
+			m["if"] = "nothing"
+		}
 	}
 	if r.Start != "" {
 		m["start"] = r.Start
@@ -555,9 +593,17 @@ func PredictionBrief(r PredictionRow) map[string]any {
 
 // BuildPredictionSummary reads the predictions part of the briefing.
 func (s *Store) BuildPredictionSummary(now time.Time) (*PredictionSummary, error) {
-	rows90, err := s.Predictions("", "", now.Add(-90*24*time.Hour).Unix(), 1000)
+	all90, err := s.Predictions("", "", now.Add(-90*24*time.Hour).Unix(), 1000)
 	if err != nil {
 		return nil, err
+	}
+	var rows90, slot []PredictionRow
+	for _, r := range all90 {
+		if r.Challenge {
+			slot = append(slot, r)
+		} else {
+			rows90 = append(rows90, r)
+		}
 	}
 	since30 := now.Add(-30 * 24 * time.Hour).Unix()
 	var rows30 []PredictionRow
@@ -574,6 +620,7 @@ func (s *Store) BuildPredictionSummary(now time.Time) (*PredictionSummary, error
 		Metrics:      PredictionMetrics,
 	}
 	weekAgo := now.Add(-7 * 24 * time.Hour).Unix()
+	ps.Challenge = buildChallengeSummary(slot, weekAgo)
 	for _, r := range rows90 {
 		switch {
 		case (r.Status == PredHit || r.Status == PredMiss) && r.DueTS >= weekAgo && len(ps.RecentGraded) < 10:

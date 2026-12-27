@@ -44,6 +44,10 @@ type FreeProposal struct {
 	Alternatives    []string       `json:"alternatives_considered,omitempty"`
 	Prediction      *Prediction    `json:"prediction,omitempty"`
 	SummaryJA       string         `json:"summary_ja,omitempty"`
+	// The challenge slot (challenge.go). Decision is only for it ("skip").
+	Challenge           bool        `json:"challenge,omitempty"`
+	Decision            string      `json:"decision,omitempty"`
+	PredictionIfNothing *Prediction `json:"prediction_if_nothing,omitempty"`
 }
 
 // ValidationError collects one-sentence, actionable error messages
@@ -244,6 +248,9 @@ func ExpandShort(p ShortProposal, c Candidate, id, runID string,
 // ValidateFree checks a free-form proposal against the allowed actions.
 func ValidateFree(p FreeProposal, allowed []string) error {
 	ve := &ValidationError{}
+	if !p.Challenge && (p.PredictionIfNothing != nil || p.Decision != "") {
+		ve.add("prediction_if_nothing and decision are only for the weekly challenge item (\"challenge\": true)")
+	}
 	if !contains(allowed, p.Type) {
 		ve.add("type %q is not allowed in this run (allowed: %s)", p.Type, strings.Join(allowed, ", "))
 	}
@@ -281,6 +288,16 @@ func ValidateFree(p FreeProposal, allowed []string) error {
 
 // ExpandFree converts a validated free-form proposal into a full proposal.
 func ExpandFree(p FreeProposal, id, runID string, now time.Time) Proposal {
+	if p.Challenge && p.Decision == DecisionSkip {
+		return Proposal{
+			ID: id, RunID: runID, CreatedAt: now.UTC(), Source: "agent",
+			Decision: DecisionSkip, Type: ActionChallengeSkip,
+			Target: Target{ChanID: p.PredictionIfNothing.ChanID}, Action: map[string]any{},
+			Rationale: strings.TrimSpace(p.Rationale), Evidence: p.Evidence, Alternatives: p.Alternatives,
+			SummaryJA: strings.TrimSpace(p.SummaryJA),
+			Challenge: true, PredictionIfNothing: p.PredictionIfNothing,
+		}
+	}
 	return Proposal{
 		ID:             id,
 		RunID:          runID,
@@ -299,6 +316,9 @@ func ExpandFree(p FreeProposal, id, runID string, now time.Time) Proposal {
 		Alternatives:   p.Alternatives,
 		Prediction:     p.Prediction,
 		SummaryJA:      strings.TrimSpace(p.SummaryJA),
+
+		Challenge:           p.Challenge,
+		PredictionIfNothing: p.PredictionIfNothing,
 	}
 }
 
@@ -364,6 +384,8 @@ func ProposalIDPrefix(t string) string {
 		return "ext"
 	case ActionFeePolicyUpdate:
 		return "fpl"
+	case ActionChallengeSkip:
+		return "chs"
 	}
 	return "prp"
 }

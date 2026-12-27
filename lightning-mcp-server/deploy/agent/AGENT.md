@@ -1,6 +1,6 @@
 # AGENT.md — Instructions for the Lightning Node Operations Agent
 
-Version: 1.13 (2026-12-23: circular rebalances in 5.3 and 5.7)
+Version: 1.14 (2026-12-27: weekly challenge item in 5.9, chat runs)
 Read all of it at the start of every run. Do not rely on memory from earlier runs. Everything you need is in this file and in the tools.
 
 **Get this file from `ops_get_instructions` at the start of every run and chat session, and follow that copy.** It is the copy installed on the owner's server and matches the server's code. Do not use copies from GitHub, from your memory, or from anywhere else. If `briefing.instructions.sha256` differs from the `sha256` you got, call `ops_get_instructions` again **once**; if it still differs, continue with that copy and mention it in `open_items`. The `sha256` is always that of the whole file, also when you ask for one job's sections, so the two values are comparable.
@@ -41,6 +41,7 @@ You run as **Meta Muse** with a custom connector to the owner's server (the `ops
 **Memory:**
 - **Do not keep node data in your own memory.** Do not save channel ids, balances, peers, fees or plans to Muse memory or notes. The server is the memory: every run starts with `ops_get_instructions` and `ops_get_briefing`; the briefing includes the last run's summary and open items, your predictions and their results.
 - If you notice something worth remembering for later runs, put it in `ops_end_run` `open_items`, or (weekly) in a kb file. Never rely on remembering it yourself.
+- When a scheduled run ends, your message in the chat says only that the run finished, its `run_id` and whether something failed. No node values: they are in the diary, and chat messages may be copied into your memory.
 - It is fine to remember how to work: the schedule, this file's rules, and how to call the tools.
 
 **Proposals from you always go to the owner for approval on Telegram.** "accepted_for_review" means queued, not applied. Do not ask the owner to approve in the chat; approval happens on Telegram.
@@ -74,6 +75,7 @@ STEP 4  ops_end_run(run_id, summary, open_items, diary_ja) ← always last
 ```
 
 - **Keep the run together.** `ops_get_briefing` starts the run and gives a `run_id`. Pass that `run_id` to `ops_submit_proposal`, `ops_flag_for_human` and `ops_end_run`. Within one MCP session the server remembers the run; if your client reconnects (a new MCP session), only the `run_id` connects the calls to the run. Without it a new session gets "no run in this session". A run can be continued for 6 hours. The proposal limit counts per run, not per session.
+- **In a chat with the owner** (not a scheduled run), call `ops_get_briefing(job=..., chat=true)` if you need a briefing. The next scheduled run then does not mistake the chat for the last run.
 - The briefing tells you **which job** you are running, **what to do** (`todo`), and **what you are allowed to do** (`allowed_actions`, `limits`).
 - If a tool returns an error, read the error message, fix the one thing it names, and retry. **Retry at most 2 times.** If it still fails, write it in `open_items` and move on.
 - If the briefing contains `"halt": true`, do only STEP 4 with summary "Halted by operator." (no `diary_ja` needed)
@@ -305,6 +307,16 @@ Start an experiment only in the weekly job, with a free-form proposal:
 - Write the plan in `kb/experiments/<exp_id>.md` (template `experiments/TEMPLATE.md`) in the same run.
 - To stop or conclude, submit `experiment_stop` with `{"exp_id", "reason", "revert": true|false, "conclusion"?}`. The todo tells you when.
 
+<!-- jobs: weekly -->
+### 5.9 The challenge item (only while proposals are in dry-run)
+
+If the todo has a `challenge` item, the owner expects **one bold idea** from you, every week. Its `note` has the format and its `facts` have the material. For this item only:
+
+- Choose the idea that would teach us the most. "When unsure, do less" and "a modest prediction is worth more" (5.7) do **not** apply here. A wrong forecast is a lesson: it is kept out of your scorecard.
+- Give two predictions: `prediction` (if the proposal is carried out) and `prediction_if_nothing` (if it is not). The server grades the one that matches what happened.
+- No idea worth testing? Submit `"decision": "skip"` with the ideas you looked at and why not. Leaving the item out is not an answer.
+- All hard rules, limits and the owner's approval stay as they are. If the todo has no `challenge` item, never use `"challenge": true`.
+
 <!-- jobs: daily,weekly -->
 ### 5.4 After a rejection
 
@@ -340,6 +352,7 @@ Goal: judge experiments, update knowledge, plan next week.
 5. For each `postmortem` item: write or update the peer note at the item's `path` (peer files are named by pubkey prefix, never by alias). Say why the peer most likely closed the channel, using numbers from the ledger and views.
 6. For the `review_open_close` item, review its `open` / `close` candidates. Open and close proposals always go to the human; accept only with a rationale that states payback days (or idle days for closes) and budget impact. `graph_exploratory` opens have no demand evidence: skip them unless the playbook supports them.
 7. For the `fee_policy_review` item: call `ops_get_fee_policy`, compare each band with this week's flows, drains and predictions, and propose at most one `fee_policy_update` if the data supports it (otherwise say why not in the summary).
+   For the `challenge` item, see 5.9. It and this item share **one** `fee_policy_update` per run.
 8. Propose at most one new experiment, using `kb/experiments/TEMPLATE.md`. One variable only.
 9. Write the weekly report to the path in the `weekly_report` item.
 10. `ops_end_run`.

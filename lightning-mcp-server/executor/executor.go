@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops"
@@ -109,7 +110,7 @@ func (e *Executor) notifyApproval(p ops.Proposal, reason string, risk ops.Risk) 
 	if e.Flags == nil {
 		return
 	}
-	details := ops.ApprovalTextJA(p, reason, &risk) +
+	details := ops.ChallengeHeadJA(p, false) + ops.ApprovalTextJA(p, reason, &risk) +
 		"\n\nボタンが使えないとき: /approve " + p.ID + "　/reject " + p.ID + " <理由>" +
 		"\n（サーバーで: lnops execute approve " + p.ID + "）"
 	if _, err := e.Flags.SaveFlag(ops.Flag{TS: e.now().UTC(), Subject: "承認待ち: " + ops.ActionLabelJA(p.Type) + " " + p.ID,
@@ -133,7 +134,15 @@ func (e *Executor) notifyFeePolicyApproval(p ops.Proposal, pol ops.FeePolicy, si
 	if e.Flags == nil {
 		return
 	}
-	details := FeePolicyApprovalTextJA(p, pol, sims, risk, reason) +
+	warn := ""
+	cur, _ := e.currentFeePolicy()
+	for _, h := range pol.HiddenBands(cur.Policy) {
+		warn += "\n" + h.TextJA()
+	}
+	if warn != "" {
+		warn = "\n" + warn
+	}
+	details := ops.ChallengeHeadJA(p, !e.G.FeeDryRun()) + FeePolicyApprovalTextJA(p, pol, sims, risk, reason) + warn +
 		"\n\nボタンが使えないとき: /approve " + p.ID + "　/reject " + p.ID + " <理由>"
 	if _, err := e.Flags.SaveFlag(ops.Flag{TS: e.now().UTC(), Subject: "承認待ち: 手数料の表 " + p.ID,
 		Details: details, Severity: "warning", Source: "executor", ProposalID: p.ID}); err != nil {
@@ -268,6 +277,7 @@ func (e *Executor) RunOnce(ctx context.Context) (Report, error) {
 		rep.Halted = true
 		return rep, nil
 	}
+	e.dropChallenges()
 	pending, err := e.Queue.PendingProposals()
 	if err != nil {
 		return rep, err
@@ -295,6 +305,33 @@ func (e *Executor) RunOnce(ctx context.Context) (Report, error) {
 	return rep, nil
 }
 
+const challengeOver = "challenge proposals exist only during dry-run, which has ended"
+
+// dropChallenges takes challenge proposals that still wait for approval out
+// of the queue once dry-run has ended: approving one would now act for real.
+func (e *Executor) dropChallenges() {
+	if e.G.DryRun {
+		return
+	}
+	ps, err := e.ListPending()
+	if err != nil {
+		e.logf("list pending approvals: %v", err)
+		return
+	}
+	for _, p := range ps {
+		if !p.Challenge {
+			continue
+		}
+		dst := filepath.Join(e.ApprovalsDir, "done", p.ID+".json")
+		_ = os.MkdirAll(filepath.Dir(dst), 0o750)
+		if err := os.Rename(filepath.Join(e.ApprovalsDir, "pending", p.ID+".json"), dst); err != nil {
+			e.logf("could not drop %s: %v", p.ID, err)
+			continue
+		}
+		e.ledger(p, "rejected", challengeOver, describe(p), 0, 0)
+	}
+}
+
 func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int) string {
 	ec, err := e.context(ctx, p)
 	if err != nil {
@@ -305,12 +342,15 @@ func (e *Executor) process(ctx context.Context, p ops.Proposal, execErrors *int)
 	}
 	ec.Advisory = p.RequireApproval
 	d, risk := e.G.EvaluateRisk(p, ec)
-	if d.Verdict == VerdictAuto && p.RequireApproval {
+	if p.Challenge && !e.G.DryRun && d.Verdict != VerdictSkip {
+		d = Decision{VerdictReject, challengeOver}
+	}
+	if d.Verdict == VerdictAuto && (p.RequireApproval || p.Challenge) {
 		d = Decision{VerdictApproval, "remote agent: every proposal needs human approval (" + d.Reason + ")"}
 	}
 	switch d.Verdict {
 	case VerdictSkip:
-		e.ledger(p, "skipped", p.Rationale, "", 0, 0)
+		e.ledger(p, "skipped", p.Rationale, strings.Join(p.Alternatives, " | "), 0, 0)
 		return "skipped"
 	case VerdictReject:
 		e.ledger(p, "rejected", d.Reason, describe(p), 0, 0)
@@ -547,6 +587,9 @@ func (e *Executor) Approve(ctx context.Context, id string) (string, error) {
 	}
 	if e.Halted() {
 		return "", fmt.Errorf("HALT is set; remove %s first", e.HaltFile)
+	}
+	if p.Challenge && !e.G.DryRun {
+		return "", fmt.Errorf("挑戦枠の提案は dry-run 中だけのものです。dry-run が終わったので承認できません（次の execute run で自動的に片づきます）")
 	}
 	ec, err := e.context(ctx, p)
 	if err != nil {

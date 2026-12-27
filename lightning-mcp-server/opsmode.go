@@ -171,6 +171,12 @@ func runServe(argv []string) error {
 			KB: ops.NewKB(*kbDir), Limits: g.Limits, HaltFile: *haltFile, Profile: *profile,
 			InstructionsPath: *instructions,
 			RequireApproval:  remoteMode,
+			// Read again for every briefing: the weekly challenge item must
+			// go away as soon as the owner ends dry-run.
+			DryRun: func() bool {
+				g, err := executor.LoadGuardrails(*guardrails)
+				return err == nil && g.DryRun
+			},
 		}
 	}
 

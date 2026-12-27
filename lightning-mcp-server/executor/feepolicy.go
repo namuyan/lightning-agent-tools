@@ -501,6 +501,7 @@ func FeePolicyApprovalTextJA(p ops.Proposal, pol ops.FeePolicy, sims []ops.FeeSi
 		}
 		b.WriteString("\n予測" + ch + ": " + pr + "\n")
 	}
+	b.WriteString(ops.IfNothingJA(p))
 	if reason != "" {
 		b.WriteString("\n判定: " + reason + "\n")
 	}

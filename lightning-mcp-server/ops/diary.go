@@ -47,6 +47,7 @@ type DiaryEntry struct {
 	Since     time.Time      `json:"since"` // the facts cover since..ended_at
 	Body      string         `json:"body"`  // written by the agent
 	Truncated bool           `json:"truncated,omitempty"`
+	Chat      bool           `json:"chat,omitempty"` // made in a chat, not by the schedule
 	Facts     []DiarySection `json:"facts"`
 }
 
@@ -179,6 +180,13 @@ func jobJA(job string) string {
 	return job
 }
 
+func (e DiaryEntry) titleJA() string {
+	if e.Chat {
+		return "オーナーとの会話（" + e.Job + "）"
+	}
+	return jobJA(e.Job)
+}
+
 // DayMarkdown renders one day.
 func (d *Diary) DayMarkdown(date string) string {
 	var b strings.Builder
@@ -194,7 +202,7 @@ func (d *Diary) DayMarkdown(date string) string {
 func (d *Diary) EntryMarkdown(e DiaryEntry) string {
 	var b strings.Builder
 	local := func(t time.Time) string { return t.In(d.loc()).Format("1/2 15:04") }
-	fmt.Fprintf(&b, "## %s %s\n\n", e.StartedAt.In(d.loc()).Format("15:04"), jobJA(e.Job))
+	fmt.Fprintf(&b, "## %s %s\n\n", e.StartedAt.In(d.loc()).Format("15:04"), e.titleJA())
 	b.WriteString("### エージェントの日誌\n\n")
 	if body := diaryBodyMarkdown(e.Body); body != "" {
 		b.WriteString(body + "\n")
@@ -247,7 +255,11 @@ func (d *Diary) IndexMarkdown(now time.Time, links bool) string {
 		}
 		fmt.Fprintf(&b, "- **%s**\n", label)
 		for _, e := range d.Entries(date) {
-			fmt.Fprintf(&b, "  - %s: %s\n", e.Job, diarySummary(e.Body))
+			job := e.Job
+			if e.Chat {
+				job = "会話"
+			}
+			fmt.Fprintf(&b, "  - %s: %s\n", job, diarySummary(e.Body))
 		}
 	}
 	return b.String()

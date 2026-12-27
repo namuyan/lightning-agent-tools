@@ -38,7 +38,9 @@ type Config struct {
 	// InstructionsPath is the deployed AGENT.md served by
 	// ops_get_instructions (the server's copy is authoritative).
 	InstructionsPath string
-	Now              func() time.Time
+	// DryRun reports whether proposals are in dry-run now (nil: no).
+	DryRun func() bool
+	Now    func() time.Time
 }
 
 // Service implements the ops tools.
@@ -48,6 +50,7 @@ type Service struct {
 	mu        sync.Mutex
 	job       ops.Job
 	runID     string
+	chat      bool
 	submitted int
 }
 
@@ -97,7 +100,8 @@ func (s *Service) Register(r Registrar) []string {
 			s.handleInstructions, all},
 		{&mcp.Tool{Name: "ops_get_briefing",
 			Description: "CALL RIGHT AFTER ops_get_instructions. Returns everything for this run: node status, health summary, budget, limits, allowed_actions, an ordered todo list, experiments, pending proposals, recent results, last run summary, playbook rules. Starts a run: pass its run_id to ops_submit_proposal, ops_flag_for_human and ops_end_run (needed when they are called on another MCP session, e.g. after a reconnect). If briefing.instructions.sha256 differs from the sha256 you read, call ops_get_instructions again once; if it still differs, continue and mention it in open_items.",
-			InputSchema: schema(map[string]any{"job": map[string]any{"type": "string", "enum": []string{"daily", "weekly", "alert"}}}, "job")},
+			InputSchema: schema(map[string]any{"job": map[string]any{"type": "string", "enum": []string{"daily", "weekly", "alert"}},
+				"chat": map[string]any{"type": "boolean", "description": "true when the owner asked for this in a chat; leave it out in scheduled runs. The next scheduled run then does not take over from this one"}}, "job")},
 			s.handleBriefing, all},
 		{&mcp.Tool{Name: "ops_end_run",
 			Description: "ALWAYS CALL LAST. Saves a 3-6 sentence summary and short open_items (English) for the next run, and diary_ja (Japanese) for the owner's diary. Safe to call again with the same run_id: it replaces what this run saved.",
@@ -140,7 +144,7 @@ func (s *Service) Register(r Registrar) []string {
 			InputSchema: schema(map[string]any{"path": str("path relative to kb/")}, "path")},
 			s.handleReadKB, all},
 		{&mcp.Tool{Name: "ops_submit_proposal",
-			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (English, >=2 numbers),\"summary_ja\" (Japanese, 1-3 sentences for the owner; required for accept/modify on the remote server),\"review_after_days\",\"modifications\"?,\"prediction\"}. Free form (weekly; in daily only experiment_stop and fee_policy_update): {type,target,action,rationale,summary_ja,evidence,expected_effect,review_after_days,prediction}. fee_policy_update: action {\"policy\": {...}} (AGENT.md 5.8; check it first with ops_check_fee_policy), target {}, and prediction.chan_id is required because there is no target channel. prediction is required for accept/modify (except experiments, open, close) and optional for skip: {\"metric\": one of briefing.predictions.metrics, \"op\": \"at_least\"|\"at_most\", \"value\", \"by_days\": 1-60, \"confidence\": low|medium|high}. The code records the baseline and grades it; you never grade your own predictions.",
+			Description: "Submit one proposal. Normal form: {\"from_candidate\",\"decision\":accept|modify|skip,\"rationale\" (English, >=2 numbers),\"summary_ja\" (Japanese, 1-3 sentences for the owner; required for accept/modify on the remote server),\"review_after_days\",\"modifications\"?,\"prediction\"}. Free form (weekly; in daily only experiment_stop and fee_policy_update): {type,target,action,rationale,summary_ja,evidence,expected_effect,review_after_days,prediction}. fee_policy_update: action {\"policy\": {...}} (AGENT.md 5.8; check it first with ops_check_fee_policy), target {}, and prediction.chan_id is required because there is no target channel. prediction is required for accept/modify (except experiments, open, close) and optional for skip: {\"metric\": one of briefing.predictions.metrics, \"op\": \"at_least\"|\"at_most\", \"value\", \"by_days\": 1-60, \"confidence\": low|medium|high}. The code records the baseline and grades it; you never grade your own predictions. For the weekly todo item \"challenge\": free form plus \"challenge\": true and \"prediction_if_nothing\" (same chan_id, metric, by_days as prediction), or without an idea {\"challenge\": true, \"decision\": \"skip\", alternatives_considered, rationale, prediction_if_nothing} (AGENT.md 5.9).",
 			InputSchema: schema(map[string]any{"proposal": map[string]any{"type": "object"},
 				"run_id": str("run_id from this run's briefing (required when this MCP session did not call ops_get_briefing)")}, "proposal")},
 			s.handleSubmit, dw},
@@ -226,6 +230,8 @@ func (s *Service) halted() bool {
 	return err == nil
 }
 
+func (s *Service) dryRun() bool { return s.cfg.DryRun != nil && s.cfg.DryRun() }
+
 func (s *Service) currentJob() (ops.Job, string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -261,18 +267,20 @@ func (s *Service) handleBriefing(ctx context.Context, req *mcp.CallToolRequest) 
 	if s.cfg.Profile != "" && job != s.cfg.Profile {
 		return fail("this server runs the %q job; call ops_get_briefing(job=%q)", s.cfg.Profile, s.cfg.Profile)
 	}
+	chat, _ := a["chat"].(bool)
 	b, err := ops.BuildBriefing(ops.BriefingInput{
 		Store: s.cfg.Store, Queue: s.cfg.Queue, KB: s.cfg.KB, Job: ops.Job(job),
 		Now: s.cfg.Now(), Limits: s.cfg.Limits, Halt: s.halted(),
-		InstructionsPath: s.cfg.InstructionsPath,
+		InstructionsPath: s.cfg.InstructionsPath, DryRun: s.dryRun(), Chat: chat,
 	})
 	if err != nil {
 		return fail("briefing failed: %v. Write this in open_items and call ops_end_run.", err)
 	}
 	s.mu.Lock()
-	s.job, s.runID, s.submitted = ops.Job(job), b.RunID, 0
+	s.job, s.runID, s.submitted, s.chat = ops.Job(job), b.RunID, 0, chat
 	s.mu.Unlock()
-	if err := s.cfg.Queue.StartRun(ops.OpenRun{RunID: b.RunID, Job: job, StartedAt: s.cfg.Now().UTC()}); err != nil {
+	if err := s.cfg.Queue.StartRun(ops.OpenRun{RunID: b.RunID, Job: job, StartedAt: s.cfg.Now().UTC(),
+		Chat: chat, Challenge: b.HasTodo(ops.TodoChallenge)}); err != nil {
 		b.Warnings = append(b.Warnings, "run state not saved ("+err.Error()+"): keep using this MCP session until ops_end_run")
 	}
 	return okJSON(b)
@@ -331,14 +339,26 @@ func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*
 	if ended && !prev.EndedAt.IsZero() {
 		now = prev.EndedAt // a resend: the run ended the first time
 	}
-	rec := ops.RunRecord{RunID: given, Job: string(job), EndedAt: now,
+	open, isOpen := s.cfg.Queue.LoadOpenRun(given, s.cfg.Now())
+	s.mu.Lock()
+	chat := prev.Chat || (isOpen && open.Chat) || (s.runID == given && s.chat)
+	s.mu.Unlock()
+	rec := ops.RunRecord{RunID: given, Chat: chat, Job: string(job), EndedAt: now,
 		Summary: summary, OpenItems: items, Instructions: ops.InstructionsInfoOf(s.cfg.InstructionsPath)}
 	if err := s.cfg.Queue.SaveRun(rec); err != nil {
 		return fail("could not save run: %v", err)
 	}
-	s.cfg.Queue.EndOpenRun(given)
+	// Reminded once: the run stays open so that the entry can still be sent.
+	remind := !ended && isOpen && open.Challenge && s.dryRun() && !s.halted() && !s.hasChallenge(given)
+	if !remind {
+		s.cfg.Queue.EndOpenRun(given)
+	}
 	res := map[string]any{"saved": true, "run_id": given}
-	if w := s.saveDiary(given, job, now, strArg(a, "diary_ja")); len(w) > 0 {
+	w := s.saveDiary(given, job, chat, now, strArg(a, "diary_ja"))
+	if remind {
+		w = append(w, "the run is saved, but the todo item \"challenge\" has no entry: submit one with this run_id (a proposal, or \"decision\": \"skip\" with the ideas you looked at and why not; AGENT.md 5.9), then call ops_end_run once more")
+	}
+	if len(w) > 0 {
 		res["warnings"] = w
 	}
 	return okJSON(res)
@@ -347,15 +367,17 @@ func (s *Service) handleEndRun(ctx context.Context, req *mcp.CallToolRequest) (*
 // saveDiary writes the run's entry in the owner's diary. The run itself is
 // already saved: a diary problem is only a warning. A resend keeps the facts
 // of the first call, and its text when the new call has none.
-func (s *Service) saveDiary(runID string, job ops.Job, now time.Time, text string) []string {
+func (s *Service) saveDiary(runID string, job ops.Job, chat bool, now time.Time, text string) []string {
 	var warnings []string
 	d := ops.NewDiary(s.cfg.Queue.StateDir)
 	e, exists := d.Entry(runID)
+	since := s.cfg.Queue.DiarySince(runID, now)
+	in := ops.DiaryFactsInput{Store: s.cfg.Store, Queue: s.cfg.Queue, KB: s.cfg.KB,
+		RunID: runID, Since: since, Now: now, Limits: s.cfg.Limits, Loc: d.Loc}
 	if !exists {
-		since := s.cfg.Queue.DiarySince(runID, now)
-		e = ops.DiaryEntry{RunID: runID, EndedAt: now, Since: since,
-			Facts: ops.BuildDiaryFacts(ops.DiaryFactsInput{Store: s.cfg.Store, Queue: s.cfg.Queue, KB: s.cfg.KB,
-				RunID: runID, Since: since, Now: now, Limits: s.cfg.Limits, Loc: d.Loc})}
+		e = ops.DiaryEntry{RunID: runID, EndedAt: now, Since: since, Chat: chat, Facts: ops.BuildDiaryFacts(in)}
+	} else {
+		e.Facts = ops.RefreshProposals(in, e.Facts)
 	}
 	if body, cut := ops.CleanDiaryBody(text); body != "" {
 		e.Body, e.Truncated = body, cut
@@ -672,7 +694,10 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		n = s.submitted
 		s.mu.Unlock()
 	}
-	if n >= max {
+	// A challenge without a proposal is a note: no approval, no count.
+	ch, _ := raw["challenge"].(bool)
+	note := ch && raw["decision"] == ops.DecisionSkip
+	if n >= max && !note {
 		return fail("max_proposals_per_run (%d) reached: stop submitting and call ops_end_run", max)
 	}
 
@@ -721,7 +746,15 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		if job == ops.JobDaily && fp.Type != ops.ActionExperimentStop && fp.Type != ops.ActionFeePolicyUpdate {
 			return fail("free-form proposals are weekly-only (except experiment_stop and fee_policy_update); use {\"from_candidate\": ...}")
 		}
-		if err := ops.ValidateFree(fp, allowed); err != nil {
+		if fp.Challenge {
+			if err := s.checkChallenge(runID, fp, now); err != nil {
+				return fail("%v", err)
+			}
+			err = ops.ValidateChallenge(fp, allowed)
+		} else {
+			err = ops.ValidateFree(fp, allowed)
+		}
+		if err != nil {
 			return fail("%v", err)
 		}
 		p = ops.ExpandFree(fp, s.nextID(now, fp.Type), runID, now)
@@ -761,7 +794,7 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		}
 	}
 
-	if s.cfg.RequireApproval && p.Decision != ops.DecisionSkip {
+	if (s.cfg.RequireApproval || p.Challenge) && p.Decision != ops.DecisionSkip {
 		p.RequireApproval = true
 		warnings = append(warnings, "this endpoint queues every proposal for the owner's approval on Telegram; it is not applied until approved")
 	}
@@ -775,8 +808,14 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 		if chk.SameAsCurrent {
 			return fail("this table is the same as the current one (%s); nothing to change", chk.Replaces)
 		}
+		for _, q := range s.cfg.Queue.RunProposals(runID) {
+			if q.Type == ops.ActionFeePolicyUpdate {
+				return fail("this run already has a fee table proposal (%s): one per run at most, because approving one makes the other stale", q.ID)
+			}
+		}
 		p.Current = map[string]any{"policy_sha": chk.Replaces}
 		feeSim, risk = chk.Simulation, &chk.Risk
+		warnings = append(warnings, chk.Warnings...)
 		if chk.Risk.Exceeded() {
 			warnings = append(warnings, "beyond guide limits ("+chk.Risk.Text()+"): the owner sees this as risk "+chk.Risk.Level+"; make the change smaller if you can")
 		}
@@ -801,11 +840,15 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 	if _, err := s.cfg.Queue.SubmitProposal(p); err != nil {
 		return fail("could not queue proposal: %v", err)
 	}
+	delta := 1
+	if note {
+		delta = 0
+	}
 	s.mu.Lock()
-	s.submitted++
+	s.submitted += delta
 	left := max - s.submitted
 	s.mu.Unlock()
-	if c := s.cfg.Queue.CountSubmitted(runID, 1); c >= 0 {
+	if c := s.cfg.Queue.CountSubmitted(runID, delta); c >= 0 {
 		left = max - c
 	}
 	return okJSON(map[string]any{
@@ -815,6 +858,40 @@ func (s *Service) handleSubmit(ctx context.Context, req *mcp.CallToolRequest) (*
 	})
 }
 
+func (s *Service) hasChallenge(runID string) bool {
+	for _, p := range s.cfg.Queue.RunProposals(runID) {
+		if p.Challenge {
+			return true
+		}
+	}
+	return false
+}
+
+// checkChallenge: the slot is open only in a run whose todo asked for it,
+// once, while proposals are still in dry-run.
+func (s *Service) checkChallenge(runID string, fp ops.FreeProposal, now time.Time) error {
+	if o, ok := s.cfg.Queue.LoadOpenRun(runID, now); !ok || !o.Challenge {
+		return fmt.Errorf("this run has no \"challenge\" todo item: leave out \"challenge\"")
+	}
+	if !s.dryRun() {
+		return fmt.Errorf("dry-run has ended, and the challenge item with it: skip the item")
+	}
+	if s.hasChallenge(runID) {
+		return fmt.Errorf("this run already has its challenge entry: one per run")
+	}
+	if fp.Type != ops.ActionFeePolicyUpdate || fp.Decision == ops.DecisionSkip {
+		return nil
+	}
+	if s.cfg.Store.FeeTableTooNew(now) {
+		return fmt.Errorf("the fee table changed less than %d days ago (%.1f): choose another action for the challenge, or decision \"skip\"",
+			ops.ChallengeTableMinDays, s.cfg.Store.FeeTableAgeDays(now))
+	}
+	if id := s.cfg.Store.FeePolicyWaiting(); id != "" {
+		return fmt.Errorf("fee table proposal %s still waits for the owner: choose another action for the challenge, or decision \"skip\"", id)
+	}
+	return nil
+}
+
 type feePolicyCheck struct {
 	OK            bool         `json:"ok"`
 	SHA           string       `json:"sha"`
@@ -822,6 +899,7 @@ type feePolicyCheck struct {
 	SameAsCurrent bool         `json:"same_as_current,omitempty"`
 	Simulation    []ops.FeeSim `json:"simulation"`
 	Risk          ops.Risk     `json:"risk"`
+	Warnings      []string     `json:"warnings,omitempty"`
 	TableJA       []string     `json:"table_ja"`
 }
 
@@ -844,7 +922,11 @@ func (s *Service) checkFeePolicy(raw any, now time.Time) (feePolicyCheck, error)
 		return c, fmt.Errorf("fee policy: %v", err)
 	}
 	c.OK, c.SHA, c.Replaces, c.TableJA = true, pol.SHA(), "none", pol.TableJA()
-	if cur, ok, _ := ops.LoadFeePolicy(ops.FeePolicyStatePath(s.cfg.Queue.StateDir)); ok {
+	cur, ok, _ := ops.LoadFeePolicy(ops.FeePolicyStatePath(s.cfg.Queue.StateDir))
+	for _, h := range pol.HiddenBands(cur.Policy) {
+		c.Warnings = append(c.Warnings, h.Text())
+	}
+	if ok {
 		c.Replaces = cur.SHA
 		c.SameAsCurrent = cur.SHA == c.SHA
 	}

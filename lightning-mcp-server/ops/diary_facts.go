@@ -45,7 +45,7 @@ func (q *Queue) DiarySince(runID string, now time.Time) time.Time {
 		for _, e := range ents {
 			var r RunRecord
 			if ReadJSON(filepath.Join(dir, e.Name()), &r) != nil || r.Job != string(job) ||
-				r.RunID == runID || r.EndedAt.After(start.Add(time.Minute)) {
+				r.RunID == runID || r.Chat || r.EndedAt.After(start.Add(time.Minute)) {
 				continue
 			}
 			if r.EndedAt.After(prev) {
@@ -357,6 +357,22 @@ func verdictJA(v string) string {
 	return MDEscape(v)
 }
 
+// RunProposals returns the proposals of one run, processed or not.
+func (q *Queue) RunProposals(runID string) []Proposal { return q.runProposals(runID) }
+
+// RefreshProposals updates the proposals of the run in facts that were
+// collected earlier (the agent submitted something after ops_end_run).
+func RefreshProposals(in DiaryFactsInput, facts []DiarySection) []DiarySection {
+	_, names := in.channels()
+	n := in.proposalSection(names)
+	for i := range facts {
+		if facts[i].Title == n.Title {
+			facts[i] = n
+		}
+	}
+	return facts
+}
+
 // runProposals returns the proposals of one run, processed or not.
 func (q *Queue) runProposals(runID string) []Proposal {
 	var out []Proposal
@@ -396,12 +412,24 @@ func (in DiaryFactsInput) proposalSection(names map[string]string) DiarySection 
 			st = verdictJA(v)
 		}
 		l := "- " + actionJA(p.Type)
+		if p.Challenge {
+			l = "- 🧪 挑戦枠: " + actionJA(p.Type)
+		}
 		if n := chanName(names, p.Target.ChanID); n != "" {
 			l += " " + n
 		}
 		s.Lines = append(s.Lines, l+": "+st)
 		if p.Prediction != nil {
 			s.Lines = append(s.Lines, "  - 予測: "+MDEscape(PredictionJA(p.Prediction)))
+		}
+		if p.PredictionIfNothing != nil {
+			s.Lines = append(s.Lines, "  - 何もしない場合の予測: "+MDEscape(PredictionJA(p.PredictionIfNothing)))
+		}
+		if IsChallengeSkip(p) {
+			for _, a := range p.Alternatives {
+				s.Lines = append(s.Lines, "  - 検討した案: "+MDEscape(truncRunes(a, 200)))
+			}
+			s.Lines = append(s.Lines, "  - 見送った理由: "+MDEscape(truncRunes(p.Rationale, 400)))
 		}
 		s.Lines = append(s.Lines, "  - ID: `"+p.ID+"`")
 	}
@@ -480,7 +508,14 @@ func (in DiaryFactsInput) predictionSection(names map[string]string) DiarySectio
 	s := DiarySection{Title: title}
 	line := func(r PredictionRow) string {
 		p := r.prediction()
-		return chanName(names, r.ChanID) + " " + MDEscape(PredictionJA(&p))
+		pre := ""
+		if r.Challenge {
+			pre = "🧪 挑戦枠（実行した場合） "
+			if r.Kind == PredIfNothing {
+				pre = "🧪 挑戦枠（何もしない場合） "
+			}
+		}
+		return pre + chanName(names, r.ChanID) + " " + MDEscape(PredictionJA(&p))
 	}
 	for _, r := range graded {
 		res := map[string]string{PredHit: "⭕ 的中", PredMiss: "❌ 外れ"}[r.Status]

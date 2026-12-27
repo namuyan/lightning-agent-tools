@@ -206,6 +206,10 @@ type Proposal struct {
 	// over the remote (HTTP) MCP endpoint: the executor queues them for
 	// human approval even when the guardrails would allow them.
 	RequireApproval bool `json:"require_approval,omitempty"`
+	// Challenge marks a proposal of the weekly challenge slot, which
+	// exists only during dry-run (challenge.go).
+	Challenge           bool        `json:"challenge,omitempty"`
+	PredictionIfNothing *Prediction `json:"prediction_if_nothing,omitempty"`
 }
 
 // LedgerEntry is one row of the ledger table.

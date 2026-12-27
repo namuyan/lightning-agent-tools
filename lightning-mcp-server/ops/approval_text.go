@@ -29,6 +29,8 @@ func ActionLabelJA(t string) string {
 		return "実験の開始"
 	case ActionExperimentStop:
 		return "実験の終了"
+	case ActionChallengeSkip:
+		return "提案なし"
 	}
 	return t
 }
@@ -74,6 +76,26 @@ func PredictionJA(pr *Prediction) string {
 	return fmt.Sprintf("%d日以内に %s が %v %s（確信度：%s）", pr.ByDays, pr.Metric, fmtVal(pr.Value), op, conf)
 }
 
+// IfNothingJA is the line of the challenge slot's second prediction.
+func IfNothingJA(p Proposal) string {
+	if pr := PredictionJA(p.PredictionIfNothing); pr != "" {
+		return "何もしない場合の予測: " + pr + "\n"
+	}
+	return ""
+}
+
+// ChallengeHeadJA tells the owner what approving a challenge does. real is
+// true when it changes the node although proposals are in dry-run.
+func ChallengeHeadJA(p Proposal, real bool) string {
+	if !p.Challenge {
+		return ""
+	}
+	if real {
+		return "🧪 挑戦枠の提案\n⚠ 承認すると本番の手数料に反映されます（手数料の表は dry-run の対象外）。\n\n"
+	}
+	return "🧪 挑戦枠の提案\nいまは dry-run なので、承認しても記録だけで実行されません。\n\n"
+}
+
 // ApprovalTextJA is the Telegram message for a proposal waiting for
 // approval. The agent's summary is untrusted text: it is sent as plain
 // text and labelled as the agent's.
@@ -103,6 +125,7 @@ func ApprovalTextJA(p Proposal, reason string, risk *Risk) string {
 	if pr := PredictionJA(p.Prediction); pr != "" {
 		b.WriteString("\n予測: " + pr + "\n")
 	}
+	b.WriteString(IfNothingJA(p))
 	if p.ReviewAfter != "" {
 		b.WriteString("見直し: " + p.ReviewAfter + "\n")
 	}

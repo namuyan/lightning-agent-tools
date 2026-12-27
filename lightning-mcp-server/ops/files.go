@@ -264,6 +264,9 @@ type RunRecord struct {
 	EndedAt   time.Time `json:"ended_at"`
 	Summary   string    `json:"summary"`
 	OpenItems []string  `json:"open_items"`
+	// Chat marks a run the owner asked for in a chat. The next scheduled
+	// run does not take over from it.
+	Chat bool `json:"chat,omitempty"`
 	// Instructions is the AGENT.md installed when the run ended.
 	Instructions *InstructionsInfo `json:"instructions,omitempty"`
 }
@@ -282,14 +285,15 @@ func (q *Queue) LoadRun(runID string) (RunRecord, bool) {
 	return r, ReadJSON(filepath.Join(q.StateDir, "runs", runID+".json"), &r) == nil
 }
 
-// LastRun returns the most recent run record for a job (nil if none).
+// LastRun returns the most recent scheduled run record for a job (nil if
+// none). Runs made in a chat with the owner are left out.
 func (q *Queue) LastRun(job string) *RunRecord {
 	dir := filepath.Join(q.StateDir, "runs")
 	ents, _ := os.ReadDir(dir)
 	var best *RunRecord
 	for _, e := range ents {
 		var r RunRecord
-		if ReadJSON(filepath.Join(dir, e.Name()), &r) != nil || r.Job != job {
+		if ReadJSON(filepath.Join(dir, e.Name()), &r) != nil || r.Job != job || r.Chat {
 			continue
 		}
 		if best == nil || r.EndedAt.After(best.EndedAt) {
@@ -308,6 +312,8 @@ type OpenRun struct {
 	Job       string    `json:"job"`
 	StartedAt time.Time `json:"started_at"`
 	Submitted int       `json:"submitted"` // proposals submitted in this run
+	Chat      bool      `json:"chat,omitempty"`
+	Challenge bool      `json:"challenge,omitempty"` // the todo had the challenge item
 }
 
 // OpenRunMaxAge is how long a started run may be continued.

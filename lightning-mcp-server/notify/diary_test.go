@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -124,6 +125,23 @@ func TestMarkdownLinesAreBalancedAndSplit(t *testing.T) {
 	for _, m := range splitMessages(lines) {
 		if units(m) > 4096 {
 			t.Fatalf("message of %d units", units(m))
+		}
+	}
+}
+
+func TestPagesAreMarked(t *testing.T) {
+	if got := addPages([]string{"a"}); got[0] != "a" {
+		t.Fatalf("one message needs no mark: %q", got)
+	}
+	msgs := splitMessages(markdownLines(strings.Repeat("- 行です\n", 1500)))
+	n := len(msgs)
+	if n < 3 {
+		t.Fatalf("%d messages", n)
+	}
+	for i, m := range addPages(msgs) {
+		mark := fmt.Sprintf("[page %d of %d]", i+1, n)
+		if !strings.HasPrefix(m, mark+"\n") || !strings.HasSuffix(m, "\n"+mark) || units(m) > 4096 {
+			t.Fatalf("page %d: %d units, %.30q", i+1, units(m), m)
 		}
 	}
 }

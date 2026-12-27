@@ -292,6 +292,53 @@ func (p FeePolicy) Simulate(chs []FeeChannel) []FeeSim {
 	return out
 }
 
+// HiddenBand is a protecting band (high fee when our side is nearly empty)
+// that an override keeps from working on its channel.
+type HiddenBand struct {
+	ChanID   string
+	Band     string
+	MaxRatio float64
+	BandFee  int64
+	Fee      int64 // what the override gives there
+}
+
+// Text is the warning for the agent.
+func (h HiddenBand) Text() string {
+	return fmt.Sprintf("the override of channel %s comes before band %q: at local ratio %g it gives %d ppm instead of %d ppm, so the channel is less protected when it runs empty",
+		h.ChanID, h.Band, h.MaxRatio, h.Fee, h.BandFee)
+}
+
+// TextJA is the warning for the owner.
+func (h HiddenBand) TextJA() string {
+	return fmt.Sprintf("⚠ …%s の専用の設定が %s 帯より先に効くので、自分側 %.0f%% のとき %d ppm になります（帯のままなら %d ppm）。枯渇を防ぐ力が弱まります。",
+		short(h.ChanID), h.Band, h.MaxRatio*100, h.Fee, h.BandFee)
+}
+
+// HiddenBands lists the protecting bands that new or changed overrides (as
+// compared with cur) hide.
+func (p FeePolicy) HiddenBands(cur FeePolicy) []HiddenBand {
+	key := func(r FeeRule) string { b, _ := json.Marshal(r); return string(b) }
+	old := map[string]string{}
+	for _, o := range cur.Overrides {
+		old[o.ChanID] = key(o.FeeRule)
+	}
+	var out []HiddenBand
+	for _, o := range p.Overrides {
+		if old[o.ChanID] == key(o.FeeRule) {
+			continue
+		}
+		for _, b := range p.Bands {
+			if b.MaxRatio == nil || *b.MaxRatio > 0.2 || b.MinRatio != nil {
+				continue
+			}
+			if bf, of := b.FeeRule.fee(*b.MaxRatio), o.FeeRule.fee(*b.MaxRatio); of < bf {
+				out = append(out, HiddenBand{o.ChanID, b.Name, *b.MaxRatio, bf, of})
+			}
+		}
+	}
+	return out
+}
+
 func writeRule(b *strings.Builder, r FeeRule, delta int64) {
 	if r.Strategy == "proportional" {
 		fmt.Fprintf(b, "strategy = proportional\nmin_fee_ppm = %d\nmax_fee_ppm = %d\n", *r.MinFeePPM, *r.MaxFeePPM)

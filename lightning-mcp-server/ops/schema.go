@@ -8,7 +8,8 @@ package ops
 //	v3: predictions
 //	v4: liquidity_costs.origin (agent | owner); the budget counts only
 //	    the agent's costs, the 90-day net counts all
-const SchemaVersion = 4
+//	v5: predictions.kind and .challenge (the weekly challenge slot)
+const SchemaVersion = 5
 
 // tablesSQL creates the ops.db tables (PROJECT.md §9).
 //
@@ -272,6 +273,7 @@ var addedColumns = []struct {
 	cols  []struct{ name, ddl string }
 }{
 	{"experiments", experimentColumnsV2},
+	{"predictions", []struct{ name, ddl string }{{"kind", "TEXT NOT NULL DEFAULT ''"}, {"challenge", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"liquidity_costs", []struct{ name, ddl string }{{"origin", "TEXT NOT NULL DEFAULT ''"}}},
 }
 
