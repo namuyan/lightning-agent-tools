@@ -24,6 +24,7 @@ type EvalContext struct {
 	Quoted        bool
 	Outflow30dSat int64
 	Rebalances    ops.RebalanceRecord
+	Probes        ops.ProbeSummary
 
 	Budget    ops.Budget
 	LoopTerms ops.LoopTerms

@@ -9,7 +9,8 @@ package ops
 //	v4: liquidity_costs.origin (agent | owner); the budget counts only
 //	    the agent's costs, the 90-day net counts all
 //	v5: predictions.kind and .challenge (the weekly challenge slot)
-const SchemaVersion = 5
+//	v6: probes; failed_htlcs.mark (rows that are no sign of demand)
+const SchemaVersion = 6
 
 // tablesSQL creates the ops.db tables (PROJECT.md §9).
 //
@@ -122,6 +123,25 @@ CREATE TABLE IF NOT EXISTS failed_htlcs (
   reason      TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_failed_ts ON failed_htlcs(ts);
+
+CREATE TABLE IF NOT EXISTS probes (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts          INTEGER NOT NULL,
+  hash        TEXT NOT NULL DEFAULT '',
+  from_chan   TEXT NOT NULL,
+  to_chan     TEXT NOT NULL,
+  amount_sat  INTEGER NOT NULL,
+  max_ppm     INTEGER NOT NULL,
+  quote_ppm   INTEGER NOT NULL DEFAULT 0,
+  status      TEXT NOT NULL,
+  ppm         INTEGER NOT NULL DEFAULT 0,
+  reason      TEXT NOT NULL DEFAULT '',
+  stuck_at    TEXT NOT NULL DEFAULT '',
+  stuck_next  TEXT NOT NULL DEFAULT '',
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  elapsed_ms  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_probes_ts ON probes(ts);
 
 CREATE TABLE IF NOT EXISTS fee_estimates (
   ts           INTEGER NOT NULL,
@@ -275,6 +295,7 @@ var addedColumns = []struct {
 	{"experiments", experimentColumnsV2},
 	{"predictions", []struct{ name, ddl string }{{"kind", "TEXT NOT NULL DEFAULT ''"}, {"challenge", "INTEGER NOT NULL DEFAULT 0"}}},
 	{"liquidity_costs", []struct{ name, ddl string }{{"origin", "TEXT NOT NULL DEFAULT ''"}}},
+	{"failed_htlcs", []struct{ name, ddl string }{{"mark", "TEXT NOT NULL DEFAULT ''"}}},
 }
 
 // viewNames lists every view so that migrations can drop and recreate them.
@@ -313,13 +334,13 @@ FROM (
 CREATE VIEW v_failed_htlc_7d AS
 SELECT chan_out AS chan_id, reason, COUNT(*) AS n, SUM(amount_sat) AS amount_sat
 FROM failed_htlcs
-WHERE ts >= ` + nowSQL + ` - 7*86400
+WHERE mark = '' AND ts >= ` + nowSQL + ` - 7*86400
 GROUP BY chan_out, reason;
 
 CREATE VIEW v_failed_htlc_30d AS
 SELECT chan_out AS chan_id, reason, COUNT(*) AS n, SUM(amount_sat) AS amount_sat
 FROM failed_htlcs
-WHERE ts >= ` + nowSQL + ` - 30*86400
+WHERE mark = '' AND ts >= ` + nowSQL + ` - 30*86400
 GROUP BY chan_out, reason;
 
 CREATE VIEW v_rebalance_cost AS

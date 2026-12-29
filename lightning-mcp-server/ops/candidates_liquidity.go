@@ -75,6 +75,20 @@ func eligible(m ChannelMetrics, h HealthResult) bool {
 	return m.ABGroup != "A" && h.Label != HealthCritical && m.Active
 }
 
+// rebalanceSourceExcess returns how much a channel can give in a circular
+// rebalance. ok is false when it has too little balance to be a source.
+func rebalanceSourceExcess(m ChannelMetrics) (sat int64, ok bool) {
+	return m.LocalSat - int64(float64(m.CapacitySat)*RebalanceKeepRatio), m.LocalRatio() >= 0.6
+}
+
+func peerChannelCount(ms []ChannelMetrics) map[string]int {
+	n := map[string]int{}
+	for _, m := range ms {
+		n[m.PeerPubkey]++
+	}
+	return n
+}
+
 func needsLiquidity(m ChannelMetrics, h HealthResult) bool {
 	return (h.Label == HealthWatch || h.Label == HealthDanger) && m.DaysOutsideMild >= liquidityDays
 }
@@ -131,18 +145,16 @@ func GenerateLiquidityCandidates(in LiquidityInput) []Candidate {
 	var sources []*src
 	for _, m := range ms {
 		h := in.Health[m.ChanID]
-		if !eligible(m, h) || m.LocalRatio() < 0.6 {
+		excess, ok := rebalanceSourceExcess(m)
+		if !eligible(m, h) || !ok {
 			continue
 		}
-		sources = append(sources, &src{m, m.LocalSat - int64(float64(m.CapacitySat)*RebalanceKeepRatio)})
+		sources = append(sources, &src{m, excess})
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].excess > sources[j].excess })
 
 	rebalanced := map[string]bool{}
-	peerChans := map[string]int{}
-	for _, m := range ms {
-		peerChans[m.PeerPubkey]++
-	}
+	peerChans := peerChannelCount(ms)
 
 	// ---------------------------------------------------------- rebalance
 	for _, m := range ms {

@@ -712,7 +712,7 @@ func ReasonJA(r string) string {
 // success ("" if none).
 func (s *Store) failedOutJA(chanID string, from, to int64) string {
 	rows, err := s.DB.Query(`SELECT reason, COUNT(*), COALESCE(SUM(amount_sat),0) FROM failed_htlcs
-		WHERE chan_out=? AND ts>? AND ts<=? GROUP BY reason ORDER BY COUNT(*) DESC`, chanID, from, to)
+		WHERE chan_out=? AND ts>? AND ts<=? AND mark='' GROUP BY reason ORDER BY COUNT(*) DESC`, chanID, from, to)
 	if err != nil {
 		return ""
 	}

@@ -34,6 +34,15 @@ limits:
   rebalance_cost_guide_pct: 50     # (quote + source fee) / target fee; red above 100 % = a loss even if sold
   rebalance_stock_guide_days: 30   # target balance after the refill / average daily outflow (30 d)
 
+  # Probes (IMPL 18.10): every 6 h, a payment to ourselves that cannot settle, to see whether
+  # the route of a refill carries this amount in one piece. Free, runs in dry-run too, stops on
+  # HALT and MAINTENANCE. Shown next to rebalance candidates only.
+  probe_enabled: false
+  probe_daily_max: 4               # per 24 h
+  probe_amount_sat: 500000         # or less, if the source has less above 50 %
+  probe_timeout_sec: 60            # lnd starts no new attempts after this
+  probe_fresh_min: 60              # show the latest result only if newer than this
+
   # Loop (costs are worst-case: swap fee + 3x miner fee + routing cap).
   loop_max_cost_ppm: 5000
   loop_max_amount_sat: 2000000

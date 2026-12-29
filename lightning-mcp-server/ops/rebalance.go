@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Circular rebalances (IMPL 18). The server quotes and pays, the agent only
@@ -59,6 +60,7 @@ type RebalanceFigures struct {
 
 	Outflow30dSat int64 // out through the target channel
 	Record        RebalanceRecord
+	Probes        ProbeSummary // shown only
 }
 
 // CostRate is (expected cost + what the source channel would have sold the
@@ -85,6 +87,17 @@ func pct(a, b int64) int64 {
 		return 0
 	}
 	return int64(math.Round(float64(a) * 100 / float64(b)))
+}
+
+// CleanAlias makes a node alias (text chosen by its owner) safe to show:
+// one line, no control characters, at most 32 characters.
+func CleanAlias(alias, def string) string {
+	return aliasOr(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && !unicode.IsSpace(r) || isBidi(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(alias, "")), def)
 }
 
 func aliasOr(alias, def string) string {
@@ -141,6 +154,9 @@ func RebalanceRisk(f RebalanceFigures, l Limits) Risk {
 		r.Notes = append(r.Notes, "在庫日数: 直近30日の流出なし")
 	}
 	r.Notes = append(r.Notes, f.Record.LineJA())
+	if s := f.Probes.LineJA(); s != "" {
+		r.Notes = append(r.Notes, s)
+	}
 	return r
 }
 

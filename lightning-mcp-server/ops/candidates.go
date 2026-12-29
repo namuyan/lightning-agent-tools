@@ -41,6 +41,14 @@ type Limits struct {
 	RebalanceStockGuideDays int `json:"rebalance_stock_guide_days" yaml:"rebalance_stock_guide_days"`
 
 	// Loop.
+	// Probes (probe.go): payments that cannot settle, to see whether the
+	// route of a rebalance works. Shown only, never used for a limit.
+	ProbeEnabled    bool  `json:"probe_enabled" yaml:"probe_enabled"`
+	ProbeDailyMax   int   `json:"probe_daily_max" yaml:"probe_daily_max"`
+	ProbeAmountSat  int64 `json:"probe_amount_sat" yaml:"probe_amount_sat"`
+	ProbeTimeoutSec int   `json:"probe_timeout_sec" yaml:"probe_timeout_sec"`
+	ProbeFreshMin   int   `json:"probe_fresh_min" yaml:"probe_fresh_min"`
+
 	LoopMaxCostPPM       int64 `json:"loop_max_cost_ppm" yaml:"loop_max_cost_ppm"`
 	LoopMaxAmountSat     int64 `json:"loop_max_amount_sat" yaml:"loop_max_amount_sat"`
 	LoopMaxRoutingFeePPM int64 `json:"loop_max_routing_fee_ppm" yaml:"loop_max_routing_fee_ppm"`
@@ -86,6 +94,11 @@ func DefaultLimits() Limits {
 		RebalanceQuoteFactor:    2,
 		RebalanceCostGuidePct:   50,
 		RebalanceStockGuideDays: 30,
+
+		ProbeDailyMax:   4,
+		ProbeAmountSat:  500_000,
+		ProbeTimeoutSec: 60,
+		ProbeFreshMin:   60,
 
 		LoopMaxCostPPM:       5_000,
 		LoopMaxAmountSat:     2_000_000,

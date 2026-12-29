@@ -8,5 +8,7 @@ uri:/lnrpc.Lightning/GetInfo
 uri:/lnrpc.Lightning/ListChannels
 uri:/lnrpc.Lightning/QueryRoutes
 uri:/lnrpc.Lightning/AddInvoice
+# Probes: make sure that no invoice has the random hash before sending.
+uri:/lnrpc.Lightning/LookupInvoice
 uri:/routerrpc.Router/SendPaymentV2
 uri:/routerrpc.Router/TrackPaymentV2

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -73,6 +74,12 @@ func (s *Store) Migrate() error {
 					return fmt.Errorf("migrate %s.%s: %w", t.table, c.name, err)
 				}
 			}
+		}
+	}
+	// v6: mark the rows recorded before the column existed.
+	if v, _ := strconv.Atoi(s.GetMeta("schema_version")); v > 0 && v < 6 {
+		if _, err := s.DB.Exec(`UPDATE failed_htlcs SET mark=`+markUnknownPeerSQL+` WHERE reason=?`, reasonUnknownNextPeer); err != nil {
+			return fmt.Errorf("migrate failed_htlcs.mark: %w", err)
 		}
 	}
 	for _, v := range viewNames {

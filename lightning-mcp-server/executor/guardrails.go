@@ -162,6 +162,14 @@ func (g Guardrails) Validate() error {
 		return fmt.Errorf("limits.rebalance_quote_factor must be >= 1")
 	case l.RebalanceCostGuidePct < 0 || l.RebalanceStockGuideDays < 0:
 		return fmt.Errorf("limits.rebalance_cost_guide_pct/rebalance_stock_guide_days must be >= 0")
+	case l.ProbeDailyMax < 0 || l.ProbeDailyMax > 24:
+		return fmt.Errorf("limits.probe_daily_max must be 0..24")
+	case l.ProbeAmountSat <= 0 || l.ProbeAmountSat > l.RebalanceMaxAmountSat:
+		return fmt.Errorf("limits.probe_amount_sat must be 1..rebalance_max_amount_sat")
+	case l.ProbeTimeoutSec < 10 || l.ProbeTimeoutSec > 300:
+		return fmt.Errorf("limits.probe_timeout_sec must be 10..300")
+	case l.ProbeFreshMin < 0:
+		return fmt.Errorf("limits.probe_fresh_min must be >= 0")
 	case len(g.RebalanceCmd) > 0:
 		return fmt.Errorf("rebalance_cmd is no longer supported: lnops rebalances through lnd itself; remove the key")
 	case l.ExperimentMinDays < 14:

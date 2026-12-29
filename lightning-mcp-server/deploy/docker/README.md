@@ -57,6 +57,8 @@ cp ../agent/AGENT.md /opt/lnops/agent/AGENT.md       # setup-host.sh は既存�
 ```
 
 - `rebalance.macaroon` がまだないとき（循環リバランスを入れた版への最初の更新）：`docker compose up -d` の**前に** `./setup-host.sh`（既存の設定・認証情報はそのまま）。`deploy/node/` を入れているなら `../node/install.sh` も
+- `rebalance.perms` が変わったとき（探査を入れた版への最初の更新など）：`rm /opt/lnops/secrets/rebalance/rebalance.macaroon && ./setup-host.sh && (cd ../node && ./install.sh)` で作り直す。古いままだと探査は送らずに中止する（リバランスには影響しない）
+- `guardrails.yaml` に新しい項目を書くのは、更新した版が動いてから（古い版は知らない項目があると起動しない）。書いたら `docker compose restart collect mcp-remote`
 - `executor.perms` が変わったとき：`/opt/lnops/secrets/executor/executor.macaroon` を消して `./setup-host.sh`。`deploy/node/` を入れているなら `../node/install.sh` も（自動の作り直しに使う写しを更新する）
 - スキーマの変更は起動時に自動で入る
 - `git pull` が以前の未追跡ファイルで止まったら、`deploy/docker/` の中の `.env` 以外の該当ファイルを消してから

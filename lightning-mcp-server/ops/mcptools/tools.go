@@ -469,6 +469,7 @@ func (s *Service) handleChannel(ctx context.Context, req *mcp.CallToolRequest) (
 			}
 		}
 		if full {
+			s.cfg.Store.AddProbeFacts(mine, s.cfg.Now(), s.cfg.Limits.ProbeFreshMin)
 			card["candidates"] = mine
 		} else {
 			// The facts repeat the metrics above.
@@ -523,6 +524,7 @@ func (s *Service) handleCandidates(ctx context.Context, req *mcp.CallToolRequest
 	if err != nil {
 		return fail("could not read candidates: %v", err)
 	}
+	s.cfg.Store.AddProbeFacts(cands, s.cfg.Now(), s.cfg.Limits.ProbeFreshMin)
 	out := map[string]any{"date": date, "kind": kind, "candidates": cands}
 	if cands == nil {
 		out["candidates"] = []ops.Candidate{}

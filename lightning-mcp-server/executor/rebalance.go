@@ -45,7 +45,7 @@ var errNotStarted = errors.New("payment not started")
 //
 // Its macaroon can pay (rebalance.perms). lnd cannot restrict a macaroon to
 // payments to ourselves, so this type only ever pays an invoice that it has
-// just created itself.
+// just created itself, or sends a payment that cannot settle (probe.go).
 type LndRebalancer struct {
 	LN     lnrpc.LightningClient
 	Router routerrpc.RouterClient
@@ -244,6 +244,7 @@ func (e *Executor) rebalanceContext(ctx context.Context, p ops.Proposal, ec *Eva
 		ec.Outflow30dSat = health[to].Metrics.Flow30dOutSat
 	}
 	ec.Rebalances, _ = e.Store.RebalanceRecord(to, ec.Now)
+	ec.Probes, _ = e.Store.ProbeSummary(to, ec.Now, e.G.Limits.ProbeFreshMin)
 
 	amt, ok1, _ := num(p.Action, "amount_sat")
 	if !ok1 || amt <= 0 {
@@ -273,7 +274,7 @@ func (ec EvalContext) rebalanceFigures(amt, maxPPM int64) ops.RebalanceFigures {
 		SourceFeePPM: ec.From.FeePPM, TargetFeePPM: ec.Target.FeePPM,
 		SourceLocalSat: ec.From.LocalSat, SourceCapacitySat: ec.From.CapacitySat, SourceAlias: ec.From.Alias,
 		TargetLocalSat: ec.To.LocalSat, TargetCapacitySat: ec.To.CapacitySat, TargetAlias: ec.To.Alias,
-		Outflow30dSat: ec.Outflow30dSat, Record: ec.Rebalances}
+		Outflow30dSat: ec.Outflow30dSat, Record: ec.Rebalances, Probes: ec.Probes}
 	if !f.Quoted {
 		f.QuotePPM = maxPPM // assume the worst
 	}

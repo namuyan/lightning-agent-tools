@@ -18,9 +18,16 @@ type FailedHTLC struct {
 	Reason    string // e.g. INSUFFICIENT_BALANCE
 }
 
-// InsertFailedHTLC stores a failed forward.
+// InsertFailedHTLC stores a failed forward. One to a channel that is not (or
+// no longer) ours gets a mark and is left out wherever demand is measured.
 func (s *Store) InsertFailedHTLC(f FailedHTLC) error {
-	_, err := s.DB.Exec(`INSERT INTO failed_htlcs(ts, chan_in, chan_out, amount_sat, reason) VALUES(?,?,?,?,?)`,
+	mark := `''`
+	if f.Reason == reasonUnknownNextPeer {
+		mark = markUnknownPeerSQL
+	}
+	_, err := s.DB.Exec(`INSERT INTO failed_htlcs(ts, chan_in, chan_out, amount_sat, reason, mark)
+		SELECT ts, chan_in, chan_out, amount_sat, reason, `+mark+`
+		FROM (SELECT ? AS ts, ? AS chan_in, ? AS chan_out, ? AS amount_sat, ? AS reason)`,
 		f.TS, f.ChanIn, f.ChanOut, f.AmountSat, f.Reason)
 	return err
 }
@@ -29,7 +36,7 @@ func (s *Store) InsertFailedHTLC(f FailedHTLC) error {
 // one reason since a time.
 func (s *Store) FailedByChan(reason string, since int64) (map[string][2]int64, error) {
 	rows, err := s.DB.Query(`SELECT chan_out, COUNT(*), COALESCE(SUM(amount_sat),0) FROM failed_htlcs
-		WHERE reason=? AND ts>=? GROUP BY chan_out`, reason, since)
+		WHERE reason=? AND ts>=? AND mark='' GROUP BY chan_out`, reason, since)
 	if err != nil {
 		return nil, err
 	}

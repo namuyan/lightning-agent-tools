@@ -62,7 +62,10 @@ type Executor struct {
 	Node         Node
 	Channels     ChannelOps // optional
 	Rebalancer   Rebalancer // optional
+	Prober       Prober     // optional
 	Loop         LoopOps    // optional
+	// MaintenanceFile marks planned downtime: no probes while it exists.
+	MaintenanceFile string
 	// Flags, when set, receives notifications for the human (written into
 	// <state>/flags, picked up by `notify watch`).
 	Flags *ops.Queue

@@ -2,7 +2,7 @@
 //
 //	lightning-mcp-server serve   [flags]   MCP server for the ops agent (read-only)
 //	lightning-mcp-server collect [flags]   collector daemon / one-shot jobs
-//	lightning-mcp-server execute <cmd>     executor (run | list | approve | reject | quotes | ab-assign | ab-sync)
+//	lightning-mcp-server execute <cmd>     executor (run | probe | list | approve | reject | quotes | ab-assign | ab-sync)
 //	lightning-mcp-server notify  <cmd>     notifications (watch | test)
 //
 // Running the binary with no subcommand keeps the upstream behaviour
@@ -401,7 +401,7 @@ func (f *execFlags) build(withNode bool) (*executor.Executor, func(), error) {
 		G: g, Store: store, Queue: &ops.Queue{ProposalDir: f.queueDir},
 		Flags:        &ops.Queue{StateDir: f.stateDir},
 		ApprovalsDir: f.approvals, HaltFile: f.haltFile, Logf: stderrLogger("execute: "),
-		FeePolicyFile: f.feePolicyFile,
+		FeePolicyFile: f.feePolicyFile, MaintenanceFile: f.maintenance,
 	}
 	if f.loopCert != "" && f.loopMac != "" {
 		lc, err := loopclient.New(f.loopURL, f.loopCert, f.loopMac)
@@ -431,7 +431,8 @@ func (f *execFlags) build(withNode bool) (*executor.Executor, func(), error) {
 				return nil, nil, fmt.Errorf("rebalancer: %w", err)
 			}
 			closers = append(closers, func() { rc.Close() })
-			e.Rebalancer = &executor.LndRebalancer{LN: lnrpc.NewLightningClient(rc), Router: routerrpc.NewRouterClient(rc)}
+			r := &executor.LndRebalancer{LN: lnrpc.NewLightningClient(rc), Router: routerrpc.NewRouterClient(rc)}
+			e.Rebalancer, e.Prober = r, r
 		}
 	}
 	return e, cleanup, nil
@@ -450,7 +451,7 @@ func runExecute(argv []string) error {
 	var f execFlags
 	f.register(fs)
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: execute [flags] run | list | approve <id> | reject <id> <reason...> | quotes | ab-assign | ab-sync | fee-policy run|schedule|show|render|propose <file>")
+		fmt.Fprintln(os.Stderr, "usage: execute [flags] run | probe | list | approve <id> | reject <id> <reason...> | quotes | ab-assign | ab-sync | fee-policy run|schedule|show|render|propose <file>")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(argv); err != nil {
@@ -461,7 +462,7 @@ func runExecute(argv []string) error {
 		fs.Usage()
 		return fmt.Errorf("missing command")
 	}
-	needNode := rest[0] == "run" || rest[0] == "approve" ||
+	needNode := rest[0] == "run" || rest[0] == "probe" || rest[0] == "approve" ||
 		(rest[0] == "fee-policy" && len(rest) > 1 && (rest[1] == "run" || rest[1] == "schedule"))
 	e, cleanup, err := f.build(needNode)
 	if err != nil {
@@ -479,7 +480,14 @@ func runExecute(argv []string) error {
 		if err != nil {
 			return err
 		}
-		return out.Encode(rep)
+		if err := out.Encode(rep); err != nil {
+			return err
+		}
+		// Probes come last and never fail the run: a fault is only logged.
+		e.RunProbe(ctx, false)
+		return nil
+	case "probe":
+		return out.Encode(e.RunProbe(ctx, true))
 	case "list":
 		ps, err := e.ListPending()
 		if err != nil {

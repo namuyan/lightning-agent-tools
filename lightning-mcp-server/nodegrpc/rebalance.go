@@ -3,8 +3,10 @@ package nodegrpc
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/lightninglabs/lightning-agent-kit/lightning-mcp-server/ops"
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -16,6 +18,9 @@ import (
 // go.mod only knows the older outgoing_chan_id (14), which newer lnd ignores
 // without an error, so the new field is added by hand (see QuoteRebalance).
 const queryRoutesOutgoingChanIDs = 20
+
+// ErrNoRoute: lnd answered, and knows no route.
+var ErrNoRoute = errors.New("no circular route")
 
 // QuoteRebalance asks lnd for the cheapest known circular route that leaves
 // through channel from and comes back through channel to (whose peer is
@@ -47,10 +52,16 @@ func QuoteRebalance(ctx context.Context, ln lnrpc.LightningClient, self, from, t
 
 	resp, err := ln.QueryRoutes(ctx, req)
 	if err != nil {
+		// lnd has no status code for this; the texts are those of its
+		// noRouteError (routing/payment_session.go).
+		if m := err.Error(); strings.Contains(m, "unable to find a path to destination") ||
+			strings.Contains(m, "insufficient local balance") {
+			return 0, fmt.Errorf("%w: %v", ErrNoRoute, err)
+		}
 		return 0, err
 	}
 	if len(resp.Routes) == 0 || len(resp.Routes[0].Hops) < 2 {
-		return 0, fmt.Errorf("no circular route")
+		return 0, ErrNoRoute
 	}
 	r := resp.Routes[0]
 	// Never trust a quote for another path: check both ends.

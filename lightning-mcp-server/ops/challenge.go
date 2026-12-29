@@ -294,7 +294,7 @@ func (s *Store) ChallengeFacts(l Limits, now time.Time) (*ChallengeFacts, error)
 			return nil, err
 		}
 		if err := s.each(`SELECT reason, COUNT(*), SUM(amount_sat) FROM failed_htlcs
-			WHERE chan_out=? AND ts>=? GROUP BY reason ORDER BY 2 DESC LIMIT 5`, func(scan func(...any) error) error {
+			WHERE chan_out=? AND ts>=? AND mark='' GROUP BY reason ORDER BY 2 DESC LIMIT 5`, func(scan func(...any) error) error {
 			var i FailedCount
 			if err := scan(&i.Reason, &i.Count, &i.Sat); err != nil {
 				return err
